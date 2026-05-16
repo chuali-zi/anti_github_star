@@ -1,0 +1,36 @@
+# Agent F2 工作日志（前端 wire-up）
+日期：2026-05-16
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- frontend/index.html (new, 复制自 desgin/index.html 然后改造 JS)
+
+## 保留不动
+- 所有 CSS（手绘 ink 风格）
+- 所有 SVG 动画
+- HTML 结构
+
+## JS 改造
+- 移除硬编码 87/82/18，改为初始 "—" 占位
+- 移除自动初始 animateAll
+- Analyze 按钮：fetch POST /api/analyze
+- loading 状态：按钮 disabled + 文本变 "Analyzing…"
+- 错误处理：inline #error-msg 元素
+- 简单 input 校验（owner/repo 或 github.com/owner/repo）
+- applyResult 把后端响应映射到三个 metric data-pct + pill class
+- buildCrowdWithCount 让 fake_ratio_pct 决定 X 数量
+
+## 与后端契约
+- POST /api/analyze {repo, starrer_limit?}
+- Response: trust_score_pct, real_stars_pct, fake_ratio_pct, verdict, verdict_label, summary, evidence
+- 错误：HTTP 4xx/5xx + JSON {detail}
+
+## 风险点
+- analyze 可能耗时 30-60s（真实抓取），用户可能以为页面卡死 — V0.1 接受
+- 无 progress bar，只有 disabled button
+- input 校验简单（regex），不验证 repo 是否存在
+
+## TODO（不实施）
+- progress / streaming 反馈
+- 历史记录
+- 多次分析对比

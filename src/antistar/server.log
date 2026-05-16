@@ -1,0 +1,36 @@
+# Agent F1 工作日志（FastAPI server + startup）
+日期：2026-05-16
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- src/antistar/server.py (new, FastAPI app with /api/analyze, /api/health, /, /static/*)
+- start.py (new, cross-platform launcher)
+- eval/requirements.txt (+fastapi, +uvicorn[standard])
+
+## API 契约（前端必看）
+POST /api/analyze
+  Request:  {"repo": "owner/name" 或 URL, "starrer_limit": 200}
+  Response: {trust_score_pct, real_stars_pct, fake_ratio_pct, verdict, verdict_label, summary, evidence}
+
+GET /api/health → {status, version}
+GET / → frontend/index.html
+GET /static/* → frontend/static/
+
+## 错误码
+- 400: 输入格式错 / repo 解析失败
+- 500: token 缺失 / 内部错误 / analyze 失败
+
+## 关键决策
+- /api/* 前缀避免和静态资源冲突
+- CORS allow_origins=["*"]（开发期，部署时收紧）
+- verdict_label 映射 clean→Trusted, suspicious→Mixed, fake→Suspicious
+- starrer_limit 默认 200（=100+50+50 分层抽样）
+
+## 风险点
+- analyze() 可能耗时 30-60s（实际抓 stargazer），前端要 loading 状态
+- 错误信息直接透传 detail，可能泄露内部信息 — V0.1 接受
+
+## TODO（不实施）
+- async/background task 让前端能 poll 状态
+- rate limiting
+- 部署时收紧 CORS
