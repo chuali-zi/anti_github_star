@@ -1,6 +1,8 @@
 # ============================================================
 # antistar Acceptance Specification - PLACEHOLDER
 # ============================================================
+# >>> 当前所在分支为 experimental/stratified-stargazer-sampling
+# >>> 抽样策略变更（分层 100+50+50），具体阈值待实验定型后回填
 # This file will be the FUTURE machine-readable acceptance contract.
 # Currently a PLACEHOLDER because the acceptance plan is still being discussed.
 #
@@ -13,11 +15,11 @@
 
 meta:
   project: antistar
-  version: 3.0
+  version: 3.1-experimental
   status: placeholder         # placeholder -> draft -> approved -> locked
   generated_at: "2026-05-13"
   human_authority: "user/chuali"
-  blocked_by: "docs/test-plan.md awaiting user approval on Q1-Q7"
+  blocked_by: "stratified sampling experiment + docs/test-plan.md Q3/Q4/Q5/Q7/Q9 awaiting user approval"
 
 note: |
   This file is intentionally empty of concrete thresholds.
@@ -48,5 +50,6 @@ forbidden_uses:
   - "Generating or running evaluation scripts before status becomes 'approved'"
   - "Citing thresholds from this file in any report or documentation"
   - "Modifying this file without first reaching consensus in docs/test-plan.md"
+  - "在 experimental/stratified-stargazer-sampling 分支中作为权威指标使用"
 
 change_log: []

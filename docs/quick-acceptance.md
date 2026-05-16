@@ -74,7 +74,7 @@ INPUT
 
 SCRIPT (抓取，本地缓存)
   for each repo (40 个):
-    starrers = github_graphql.get_stargazers(repo, limit=200)
+    starrers = github.fetch_stratified(repo, n_early=100, n_recent=50, n_random=50)
     cache.save(repo, starrers)
   # 重跑用 sqlite 缓存，零 API 成本
 
@@ -192,6 +192,7 @@ ANTISTAR 快速验收 v1
 3. **鲁棒性**：对 2025 Q4 后新型 fake 行为是否仍 work
 4. **可解释性**：能否展开到具体证据
 5. **小项目场景**：100-500 stars 区间表现
+6. **分层抽样的副作用**：早期 starrer 在 launch 期可能含活跃度低的真粉（HN/Reddit 跟风），可能让 clean repos 的 fake_rate 略升。需重新评估 T3 误伤率
 
 这些留给完整验收（`test-plan.md`）。
 
@@ -288,3 +289,4 @@ D:\projects2\antistar\eval\
 | 日期 | 修改 | 内容 |
 |---|---|---|
 | 2026-05-14 | initial | 创建快速验收方案，基于用户"算法验证算法也接受"的明确容忍 |
+| 2026-05-14 | stratified-sampling | 实验分支：改为分层抽样 100 ASC + 50 DESC + 50 random（experimental/stratified-stargazer-sampling） |

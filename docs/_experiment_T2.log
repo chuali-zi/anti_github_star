@@ -1,0 +1,21 @@
+# Agent T2 工作日志
+日期：2026-05-14
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- docs/test-plan.md（§ 2.2 NOTE, § 4 caveat, § 5.2 NOTE, § 5.3 行, § 8 Q9, § 11 变更日志）
+- eval/spec.yaml（banner, meta.version, blocked_by, forbidden_uses）
+
+## 关键决策
+- T2 多 agent 投票必须同步工具的分层抽样（一致性保证）：每 agent 看 20 starrer = 10+5+5
+- T1 抽样策略需同步说明（避免比 sanity check 和工具实际行为不一致）
+- 红线阈值不改（让实验结果说话）：实验后用户决策是否调整或回滚
+- Q9 加入待决策列表
+
+## 风险点
+- T3 误伤率红线 (≤0.05) 可能在新抽样下不达标，需用户决策
+- spec.yaml 在 experimental 分支不可作为权威，待回主分支再回填
+
+## TODO
+- 等源代码实施完成跑 Test B 看新 baseline
+- 跑 T3 误伤评估（公认高质量项目集）

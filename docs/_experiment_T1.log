@@ -1,0 +1,18 @@
+# Agent T1 工作日志
+日期：2026-05-14
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- agent.md（§ 1.3, § 1.6, § 5, 末尾元数据）
+- docs/quick-acceptance.md（§ 2, § 5, § 11）
+
+## 关键决策
+- 抽样配比 100+50+50：基于学术 Astronomer (ASC 优先) + 业界 200-500 推荐 + 统计 n=139 阈值
+- 小项目 fallback < 300 stars 全量：避免分层规模无法满足
+
+## 风险点
+- T3 误伤率可能上升（早期 launch 期真粉活跃度低）— 需要源代码改完后重测验证
+- 当前 Test B baseline (AUC=0.897) 会失效，需重跑
+
+## TODO
+- 等待源代码实施完成后跑 Test B 看新 baseline

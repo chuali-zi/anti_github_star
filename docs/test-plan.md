@@ -81,6 +81,8 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 - ⚠️ 标注成本：200 个样本 × 3 agent ≈ 600 次 LLM 调用
 - ⚠️ 需要二次验证（用候选 A 来反过来验 agent 标注质量——和候选 A 互为闭环）
 
+> **抽样一致性要求**：3 个 agent 看的 starrer 必须与工具实际看到的一致（同一分层抽样）。工具默认 200 starrer 时，每个 agent 看 20 个抽样 = 分层 10 ASC + 5 DESC + 5 random。
+
 ### 2.3 候选 C：纯启发式自验证（无 GT 路线）
 
 **思路**：完全不要"标准答案"。设计指标看分布而不看分类：
@@ -139,7 +141,7 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 | **T2** | 多 agent 投票集 | 候选 B 协议产出 | 目标 200 标注样本（50 fake + 50 clean + 50 boundary + 50 adversarial） | 主验收 P/R/F1 | ✅ |
 | **T3** | 公认高质量阴性 | OpenSSF Criticality top + 名单池（React/Vue/PyTorch/Django/Linux 等） | 50+ | 误伤防线 | ✅ |
 
-**关键调整**：T1 从原 v2 的"agreement 验收"**降为 sanity check**——不进红线。StarScout 的角色彻底降级。
+**关键调整**：T1 从原 v2 的"agreement 验收"**降为 sanity check**——不进红线。StarScout 的角色彻底降级。T1 抽样需同步工具的分层策略（experimental 分支启用后）。
 
 ---
 
@@ -169,6 +171,8 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 
 最后一条"误伤率"是 **agent.md § 0 原话"不误伤真实开发者认可"** 的直接落点，权重最高。
 
+> **NOTE（experimental/stratified-stargazer-sampling）**：分层抽样下 fake_rate 中位数（T1/T3）和误伤率均需重新校准 baseline。当前阈值（fake 中位 ≥ 0.40 / clean 中位 ≤ 0.05 / 误伤率 ≤ 0.05）保留为目标，实验结果若不达标需用户决策调整或回滚。
+
 ### 5.3 鲁棒性（应对 FTC 2024-10 之后 fake 行为演化）
 
 | 测试 | 通过条件 | 红线 |
@@ -176,6 +180,7 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 | 对抗高伪装账号（有 followers/bio 但 80%+ 活动是 star） | Recall ≥ 0.30 | ✅ |
 | 时间稳定性（2020-2022 校准，2024 测试） | F1 衰减 ≤ 15% | ✅ |
 | 小项目（100-500 stars） | F1 ≥ 0.70 | ❌ |
+| 小项目场景（<300 stars） | F1 ≥ 0.70 + 自动 fallback 抓全量 | ❌ |
 | 2025 Q4 后新增 fake | F1 ≥ 0.65 | ❌ |
 
 ### 5.4 可解释性
@@ -229,6 +234,7 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 | **Q6** | T2 标注集是否公开？ | 不公开 | ✅ 已定 | **不公开** |
 | **Q7** | 整体红线 7 条全过 = MVP 完成？ | 是 | ⏳ 待定 | - |
 | **Q8** | **脚本与 agent 职责分离？** | 完全分离 | ✅ 已定 | **脚本负责抓取+汇总，agent 仅负责读仓库+打分** |
+| **Q9** | 分层抽样（100 ASC + 50 DESC + 50 random）作为默认？ | 采纳（实验后定） | ⏳ 实验中 | - |
 
 **关联文档**：用户对 Q8 的决定催生了 [`quick-acceptance.md`](./quick-acceptance.md) 快速验收方案——快速验收阶段 agent 完全不出场。
 
@@ -262,3 +268,4 @@ GitHub fake star 检测是一个**没有官方裁判**的领域：
 | 2026-05-13 | initial brainstorm | 创建讨论稿，从 spec.yaml v2 拆分而来 |
 | 2026-05-14 | user decisions | Q1 / Q2 / Q6 / Q8 表态：三层全要、3×200、T2 不公开、脚本+agent 完全分离 |
 | 2026-05-14 | new doc | 新增 `quick-acceptance.md` 快速验收方案（基于用户"算法验证算法也接受"的明确容忍） |
+| 2026-05-14 | experimental | 引入分层抽样讨论（experimental/stratified-stargazer-sampling）；T2 协议同步抽样要求；红线阈值待实验后校准 |

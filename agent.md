@@ -48,6 +48,17 @@
 | **星星异常** | 时间序列突变检测（PELT）、月度增量爆发模式、与代码活动的脱节程度 |
 | **账号异常** | 低活跃度特征（注册时间、followers、bio、头像、活动模式）、only-star 行为、协同（lockstep） |
 
+**抓取策略：分层混合抽样（每 repo 固定 200 个 starrer）**
+
+| 层 | N | 顺序 | 目的 |
+|---|---|---|---|
+| 早期 | 100 | ASC by starred_at | 检测黑产第一波刷星（Astronomer 经验） |
+| 最新 | 50 | DESC by starred_at | 检测近期突刺 |
+| 随机 | 50 | RANDOM OFFSET | 代表整体分布，避免端点偏差 |
+| 合计 | 200 | | API ~3 points/repo |
+
+小项目 fallback：if total_stars < 300 → 抓全量
+
 ### 1.4 数据来源
 
 - **主**：GitHub GraphQL + REST API（对应原话"github 提供 api"）
@@ -63,6 +74,7 @@
 
 - 单仓端到端 ≤ 10 秒（不算冷启动 API 配额）
 - **完全确定性**：同一 repo 同一时间跑两次结果必须一致
+- API cost ~3 points/repo（分层抽样总和）
 
 ---
 
@@ -128,6 +140,7 @@
 - [x] `docs/quick-acceptance.md` 快速验收草案完成
 - [ ] **`docs/test-plan.md` 完整验收方案 Q3/Q4/Q5/Q7 待定** ← 当前阻塞项
 - [ ] 两份验收文档锁定 → 回填 `eval/spec.yaml`
+- [ ] 分层抽样实验（experimental/stratified-stargazer-sampling 分支）← 进行中
 - [ ] 实施 W1-W4（见下方路线图）
 
 ---
@@ -190,5 +203,5 @@ D:\projects2\antistar\
 ---
 
 **最后更新**：2026-05-14  
-**版本**：v3.1-draft  
-**状态**：执行契约已定 + 快速验收已起草，完整验收 Q3/Q4/Q5/Q7 待定
+**版本**：v3.2-experimental  
+**状态**：执行契约已定 + 快速验收已起草，完整验收 Q3/Q4/Q5/Q7 待定 | 实验中：分层抽样
