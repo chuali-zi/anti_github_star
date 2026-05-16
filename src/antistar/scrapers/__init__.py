@@ -1,0 +1,1 @@
+"""antistar scrapers package"""

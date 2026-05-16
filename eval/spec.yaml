@@ -1,0 +1,52 @@
+# ============================================================
+# antistar Acceptance Specification - PLACEHOLDER
+# ============================================================
+# This file will be the FUTURE machine-readable acceptance contract.
+# Currently a PLACEHOLDER because the acceptance plan is still being discussed.
+#
+# >>> DO NOT TREAT THIS AS AUTHORITATIVE YET <<<
+# >>> DO NOT WRITE EVALUATION CODE AGAINST THIS FILE YET <<<
+#
+# Main discussion : ../docs/test-plan.md
+# Mission authority: ../agent.md § 0  (user's verbatim statement)
+# ============================================================
+
+meta:
+  project: antistar
+  version: 3.0
+  status: placeholder         # placeholder -> draft -> approved -> locked
+  generated_at: "2026-05-13"
+  human_authority: "user/chuali"
+  blocked_by: "docs/test-plan.md awaiting user approval on Q1-Q7"
+
+note: |
+  This file is intentionally empty of concrete thresholds.
+
+  All acceptance discussion currently lives in ../docs/test-plan.md, which contains:
+
+    - 3 candidate verification schemes
+      A: GitHub actual deletion events (independent external arbiter)
+      B: Multi-agent voting annotation (semi-objective consensus)
+      C: Pure heuristic self-verification (distribution separation only)
+
+    - Recommended combination: A + B + C three-layer defense
+
+    - 7 open questions awaiting user decision (test-plan.md § 8):
+      Q1: Adopt A+B+C combo or single scheme?
+      Q2: How many agents / samples for voting?
+      Q3: T0 sampling scale?
+      Q4: StarScout's role?
+      Q5: Multi-LLM vendor requirement?
+      Q6: Whether to publish T2 annotation set?
+      Q7: 7 red lines = MVP done?
+
+  Only AFTER the user resolves Q1-Q7 in docs/test-plan.md will this file
+  be filled with concrete, machine-readable thresholds. Until then, any
+  evaluation code that imports this file MUST raise an error.
+
+forbidden_uses:
+  - "Generating or running evaluation scripts before status becomes 'approved'"
+  - "Citing thresholds from this file in any report or documentation"
+  - "Modifying this file without first reaching consensus in docs/test-plan.md"
+
+change_log: []

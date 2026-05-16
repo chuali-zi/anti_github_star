@@ -1,0 +1,1 @@
+2026-05-14 [CREATED] src/antistar/api.py — 主公开 API analyze()，支持 owner/name 及完整 GitHub URL 格式输入，输出 §1.2 schema。

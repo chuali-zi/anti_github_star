@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.pytest_cache/
+.env
+test/StarScout/
+eval/cache.sqlite
+eval/quick_check_reports/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

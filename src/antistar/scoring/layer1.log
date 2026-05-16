@@ -1,0 +1,12 @@
+2026-05-14: 创建 layer1 V1.0。新增 19 特征（在原始 9 维基础上扩展）：
+  正向：followers_eq_zero, repos_zero, no_name, no_location, bio_only_empty
+  保护（负权重）：has_repos, has_following, has_followers, has_bio, very_active
+  交互：star_only_AND_no_name, star_only_AND_empty_profile, star_only_AND_no_following,
+        zero_all_activity, very_low_activity,
+        repos_zero_AND_no_name, repos_zero_AND_bio_empty, repos_zero_AND_no_followers
+  注：new_account / account_very_new 为负权重（StarScout fake 账号普遍比 clean 更老）。
+训练集：StarScout 250101，N=8194 fake + 9070 clean（seed=999，受数据集大小限制）。
+_BIAS=-4.037970（bias_raw=-0.101570 + calibration_offset=-3.936400），
+校准使 sigmoid 的 0.5 分界对应多项强指标同时触发，优先保证 Precision。
+Test A (seed=42, 100+100): AUC=0.790 P=0.85 R=0.67 F1=0.75 ✓ PASS
+  exit code=0 (confirmed by python eval/quick_check.py --tests A)

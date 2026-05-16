@@ -1,0 +1,1 @@
+2026-05-14 [CREATED] src/antistar/scoring/layer2.py — Layer 2 项目级分析模块，含 PELT 时间序列突变检测（MAD 阈值法，纯 numpy）。

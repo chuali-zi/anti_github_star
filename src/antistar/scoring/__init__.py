@@ -1,0 +1,1 @@
+"""antistar scoring package"""
