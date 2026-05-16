@@ -60,6 +60,7 @@ _USER_JSON_FIELDS = [
     "followers", "following", "public_repos", "public_gists",
     "bio", "blog", "email", "twitter_username",
     "avatar_url", "gravatar_id", "name", "company", "location",
+    "hireable",
 ]
 
 

@@ -1,0 +1,37 @@
+# Voter 3 投票（鲁棒性角度）
+
+立场：准确率必须 face-value 到 2028。表面信号（可改名、可填 bio、可换 AI 头像）
+在 2026 年已半失效，2028 年必死。只有**结构性信号**（协同行为、网络比率）
+让黑产为规避付出"不刷"的成本——这才是 future-proof 的定义。
+
+## 抗演化矩阵
+
+| 方案 | 信号类型 | 黑产规避成本 | 5 年（2031）有效性 | 评分 |
+|---|---|---|---|---|
+| A 零成本特征扩展 | 表面（username/hireable/avatar/aged_empty） | 低：改名、填 hireable=true、AI 头像、给老号填假 commit（W3 §2 "高端 60-90 天养号 + bio + commit"已经在做） | 30%（aged_empty 还能撑一阵，其余两年内归零） | 3 |
+| B LightGBM 替代 log-odds | 模型层（特征同 A） | 模型不改变信号本质；可解释性下降反而方便黑产灰盒探测最便宜的翻牌特征 | 与底层特征同步衰减，模型救不了垃圾特征 | 2 |
+| C CopyCatch 协同检测 | 结构性（lockstep n≥50/m≥10/Δt=30d） | 高：要规避必须**不批量**，即放弃规模经济。W3 §3 明确"低端订单数小时全量交付 → lockstep 信号极强"，高端缓慢投递也只是把窗口拉宽，n×m×ρ 仍可调参追上 | 80%+：W3 §5 表格判定 lockstep "2025–2026 仍强"，是少数几个不衰减信号 | 9 |
+| D 比率信号（fork/star, watcher/star, ghost%） | 结构性（仓库级聚合） | 高：W3 §1 顶级订单 $0.85/star 仅含 star；要刷 fork 需 contributor 权限/PR 历史，watcher 留存更贵。FreeDomain watcher/star=0.001、Union fork/star=0.052、Shardeum 0.022——全是付不起的 ratio | 85%+：W3 §4 把 fork/star 列为"当前最可靠 post-star engagement 信号"；ghost% 即使 LLM bio 也救不了零 follower/零 repo 的结构 | 9 |
+
+## 排名
+
+1. **方案 D（9 分）**：W3 §4 表格直接把 fork/star、watcher/star、ghost% 列为**真实 vs 黑产**最清晰的边界（fork/star 真实 15–25% vs 黑产 <5%；watcher/star 真实 2–5% vs <0.1%）。这是**仓库级**结构信号，单账号伪装再像也改不了池子的池底。
+2. **方案 C（9 分）**：W3 §2 时间线明确 2022 后 lockstep 才出现，且 "2025–2026 有效性：强"。规避 = 不批量 = 客户不会买。与 D 互补：C 抓批量，D 抓"刷了 star 没刷其它"。
+3. **方案 A（3 分）**：W3 §5 已经写明 "新账号 <180 天" 信号"2025–2026 弱"，"零 repo / 零 follower 由强降中"。username_entropy 改名 5 秒、hireable 一键改、default_avatar 被 AI 头像（W3 §2 2025-2026 明确）秒杀。aged_empty_mismatch 是 A 里唯一有点结构性（age × content × activity 组合，W3 §5 第 4 条原话），但仍属账号级表面信号。
+4. **方案 B（2 分）**：换模型不换信号 = 给烂米换电饭锅。可解释性下降在对抗场景是**减分**——黑产可灰盒查询自家小号被打几分，二分查找出最便宜的可改特征（W3 §1 已显示运营商把"封号成本"建模进定价，他们一定也会建模特征成本）。
+
+## 综合推荐
+
+**D + C 双结构性方案叠加**是 2028 唯一站得住的组合。D 抓"star 池子比例不对"（仓库级），
+C 抓"一群号一起动"（账号集合级），两者攻击面正交。W3 §3 末尾 FreeDomain/Union/Shardeum
+三案例全部用比率被钉死——这就是结构性信号的力量。
+
+## 警告
+
+- **方案 A 2028 大概率失效**：W3 §2 2025-2026 已记录 LLM 生成 commit/bio/comment、AI 头像、
+  老号养 60-90 天。A 的四个特征里 username_entropy / hireable_false / default_avatar 三个
+  在 2026 年就是延迟报废件，2028 等于 0。
+- **方案 B 单独上更危险**：表面特征 + 黑盒模型 = 黑产可通过 API 探测梯度（W3 §1 显示
+  $5,000/账号成品老号市场存在 → 攻击预算充足）。若上 B，必须同时上 C/D 提供结构性骨架。
+- **不要把准确率短期 AUC 当北极星**：W3 §2 "2022→2024 fake star 增长 100x"——同一时期
+  StarScout 经典 new_account 信号被打穿，谁优化 AUC 优化得越狠衰减得越快。

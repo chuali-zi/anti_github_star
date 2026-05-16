@@ -1,0 +1,200 @@
+---
+date: 2026-05-16
+topic: 黑产刷 GitHub Star 的实际操作机制 — 深度 web research
+branch: experimental/stratified-stargazer-sampling
+---
+
+# 1. 当前黑产价格 + 服务清单
+
+## 价格分层（截至 2025-2026）
+
+| 档次       | 单价（美元/star） | 来源账号质量                 | 交付时间     | 留存保障        |
+|----------|--------------|--------------------------|----------|-------------|
+| 低端抛弃型    | $0.03–$0.10  | 新注册空号 / 当日创建            | 数小时内     | 75% 留存率     |
+| 中端       | $0.20–$0.50  | 有少量活动历史                | 1–2 周    | 30 天补发      |
+| 高端"真实"型  | $0.80–$0.90  | 养号 60–90 天，有 commit、bio | 数周渐进交付   | "non-drop" 承诺 |
+| 成品老号     | 最高 $5,000/账号 | 5 年 commit 历史 + 徽章 + 粉丝  | Telegram 直销 | —           |
+
+**典型套餐**：
+- 100 stars：€8（低端）/ €80（高端）
+- 1,000 stars：$64（Baddhi Shop，75% 留存）
+- 高端商家 GitHub24（德国注册 Moller und Ringauf GbR）：€0.85/star，持久性高
+
+**补充服务**：
+- "Star insurance"：额外 $20–50，承诺替换被 GitHub 删除的 stars
+- 账号损耗成本已内建：运营商将封号成本转嫁到报价，封号后自动补发
+
+**来源**：[Awesome Agents Investigation](https://awesomeagents.ai/news/github-fake-stars-investigation/) | [DEV.to Fake Economy](https://dev.to/dev_tips/the-fake-github-economy-no-one-talks-about-stars-followers-and-5k-accounts-43pn) | [ResearchGate merchant table](https://www.researchgate.net/figure/A-non-exhaustive-list-of-GitHub-star-merchants_tbl1_387184488)
+
+## 服务渠道
+
+- **Fiverr**：至少 24 个活跃卖家（公开搜索可见）
+- **专属网站**：12+ 个公开网站，有些声称累计交付 310 万 stars / 53,000 客户
+- **Telegram 频道**：销售成品老号（$5,000 级别），以及批发 star 套餐
+- **中国市场（Tsinghua 研究记录）**：QQ/WeChat 推广群 1,020+ 成员，每日处理约 20 个仓库，年收入估计 $340–440 万
+- **36kr 报道（2024）**：AI 项目是中国黑产"最积极购买者"，0.5 元/star（≈$0.07）是常见报价
+
+**来源**：[36kr EN](https://eu.36kr.com/en/p/3777351039862789) | [StartupHub.ai](https://www.startuphub.ai/ai-news/cybersecurity/2026/github-fake-stars-reputation-as-a-service)
+
+
+# 2. 黑产账号演化时间线
+
+## 2020 之前（前期）
+- 粗放阶段：批量注册新号，立刻 star，无 bio、无 repo、无 follower
+- 账号寿命短，被 GitHub 快速识别删除
+- StarScout 的"低活跃签名"完全覆盖此类模式
+
+## 2021–2022（规模化初期）
+- 刷星服务开始规模化；fake stars 在 2022 年前几乎为 0
+- 引入"lockstep"模式：控制批量账号在 30 天内协同 star 同一批仓库
+- CMU 研究确认：2022 年后开始出现可测量的 lockstep 集群
+
+## 2023–2024（对抗升级）
+- **账号老化**：median 账号年龄超过 1,000 天（购买或专门养号），规避"新账号"过滤器
+- **老号仍然空洞**：~1/3 零 repo、50%–80% 零 follower、~1/4 完全 ghost（无 bio 无活动）
+- **伪装性 star**：fake 账号故意给知名真实项目（如 linux/tensorflow）打 star，混淆检测
+- **2024 峰值**：7 月，15.84% 的 ≥50 stars 仓库涉及 fake star 行动；单月 3,216 仓库 + 30,779 账号
+- **100x 增幅**：2022→2024，fake star 行动规模增长两个数量级
+
+## 2025–2026（AI 辅助对抗）
+- **LLM 生成内容**：GPT-4 / Claude / 开源模型生成技术评论、issue 回复、commit message，肉眼难辨真伪
+- **生成式 profile 图片**：AI 生成头像提升账号可信度
+- **缓慢投递**：模拟 organic 增长曲线，数周内渐进交付（匹配真实 launch 的 spike 形状）
+- **跨平台协同**：部分服务与伪造 Product Hunt 上榜 / HN 帖子联动，制造"外部爆款"解释 star 峰值
+- **封号预算化**：运营商将账号损耗内建入报价，快速重建替换网络
+
+**来源**：[arXiv 2412.13459v2](https://arxiv.org/html/2412.13459v2) | [BleepingComputer](https://www.bleepingcomputer.com/news/security/over-31-million-fake-stars-on-github-projects-used-to-boost-rankings/) | [StartupHub.ai](https://www.startuphub.ai/ai-news/cybersecurity/2026/github-fake-stars-reputation-as-a-service)
+
+
+# 3. 典型订单执行模式
+
+## 交付速度 / 时间分散
+
+- **低端订单**：数小时内全量交付 → lockstep 信号极强，GitHub 检测容易
+- **中端订单**：1–2 周内分散，模拟有机增长
+- **高端订单**：数周渐进，刻意对齐 launch / HN / ProductHunt 节奏
+
+## 锁步（lockstep）特征
+StarScout 配置参数：n≥50 账号、m≥10 仓库、时间窗 Δt=30 天、覆盖率 ρ=0.5
+→ 即：50+ 个账号在 30 天内 star 同样的 10+ 个仓库 → 触发 lockstep 签名
+
+## star 后账号活动
+- 绝大多数 fake 账号 star 完即沉默：不 fork、不 watch、不提 issue
+- FreeDomain 案例：157,000 stars，watcher 仅 168（watcher/star = 0.001，正常仓库为 0.02–0.05）
+- Union Labs：fork/star = 0.052（正常 baseline ≈ 0.16）
+- 这两个比率是检测 "star but no engagement" 的核心信号
+
+## 是否覆盖其他动作
+- 基础订单：仅 star
+- 高端订单：部分覆盖 fork + watch，提升比率
+- 顶级伪装：LLM 生成 issue 评论，制造 "有人在用" 的假象
+
+
+# 4. 黑产 vs 跟风真实区分边界
+
+| 特征              | 真实 HN/viral launch               | 黑产刷星                        |
+|-----------------|----------------------------------|------------------------------|
+| ghost 账号占比     | ~1%                              | 28.7%–81.3%（极端案例）           |
+| fork/star 比率    | 15%–25%（Flask 23.5%，LangChain 15.5%）| <5%（严重操控仓库常见 <2%）           |
+| watcher/star 比率 | 2%–5%                            | <0.1%（极端案例）                 |
+| 账号年龄分布         | 多样，多为有活跃历史的老号                    | 大量 1,000+ 天老号但内容为空           |
+| 粉丝数            | 分布自然                            | 50%–80% 零粉丝                  |
+| star 速度         | spike 后衰减（跟 launch 事件绑定）          | 均匀或缓慢渐进（高端）/ 单日骤升（低端）       |
+| 外部讨论           | HN / Reddit / Twitter 有独立讨论      | 仅 GitHub 上有数据                |
+| issue/PR 质量     | 真实技术问题，有来回讨论                     | 空缺 or LLM 生成（2025 后难辨）       |
+| 真实增长系数         | +0.36%/月 持续增长（CMU 面板回归）           | +0.07%/月，t+1 后转负             |
+
+**关键陷阱**：HN 真实 launch 也会带来大量低活跃账号（首次访问 GitHub 的路人），ghost 比率会短暂升高。区分点在于：
+- 真实 launch → ghost 比率升后会随社区建立而恢复正常
+- 黑产 → ghost 比率始终居高，且无后续活跃
+
+
+# 5. 对 antistar 反制策略的具体启示
+
+## 现有 17 维特征的有效性重评
+
+| 特征类别           | 2024 之前有效性 | 2025–2026 有效性 | 建议                       |
+|----------------|------------|--------------|--------------------------|
+| 账号年龄 <180 天    | 强          | 弱            | 黑产已大量使用 1,000+ 天老号，单维度不够  |
+| 零 repo 账号占比    | 强          | 中            | 高端服务已给账号添加 repo，但仍远低于真实用户 |
+| 零 follower 占比  | 强          | 中            | 同上，但 50–80% 仍为零粉丝          |
+| lockstep 时间窗检测 | 强          | 强            | 核心信号，难以完全规避               |
+| star 速度曲线      | 中          | 中            | 高端已模拟 organic 曲线，需结合外部事件校验 |
+
+## 建议新增特征
+
+1. **账号最后活跃距 star 时间差**（last_activity_gap）
+   - 老号养完后用于 star，最后一次真实活动可能在数月甚至数年前
+   - 若 last_activity_to_star > 365 天 → 强疑似信号
+
+2. **fork/star 比率**（fork_star_ratio）
+   - 正常 15%–25%；操控仓库常见 <5%
+   - 这是当前最可靠的 post-star engagement 信号
+
+3. **watcher/star 比率**（watcher_star_ratio）
+   - 极低（<0.5%）是强异常信号
+
+4. **账号内容密度评分**（content_density）
+   - 即使老号也可以是"空洞老号"：零 repo + 零 follower + 零 bio + 1,000 天年龄
+   - 需综合：age × content × activity 三维，而非单看 age
+
+5. **issue/PR 参与率**（engagement_depth）
+   - star 后有无 issue/PR/comment 活动
+   - 尤其关注 LLM 风格评论（2026 后需要 NLP 子分类器）
+
+6. **cross-repo star 多样性**（stargazer_diversity）
+   - fake 账号倾向于 star 同一个操控者的多个仓库（lockstep 的变体）
+   - 检测 stargazer 的 star 列表中有多少来自同一组织/操控者
+
+7. **外部信号对齐**（external_signal_alignment）
+   - star 峰值是否与 HN/ProductHunt/Twitter 外部事件对齐
+   - 无外部解释的大规模 spike 是独立的高权重信号
+
+## 阈值调整建议
+- "new_account < 180 天" → 调整为组合条件：
+  `(age < 180) OR (age > 365 AND last_activity > 365 days ago AND repos == 0)`
+- ghost 定义扩展：不仅看 age，还要看 content_density < threshold
+
+
+# 6. 公开黑名单 / 案例数据集
+
+## 可用数据集
+
+| 资源 | 内容 | 链接 |
+|-----|-----|-----|
+| StarScout Zenodo（ICSE 2026） | 18,617 个仓库 + 301,000 账号的完整 fake star 标注集，含 240701/241001/250101 三个时间切片 | https://zenodo.org/records/17009694 |
+| StarScout GitHub | 代码 + 数据目录，BigQuery SQL + MongoDB 数据库 | https://github.com/hehao98/StarScout |
+| Heath Dutton Gist（Jan 2025） | 疑似人工刷星项目列表（1 月快照） | https://gist.github.com/heathdutton/14dc1fd16db67eb272335f79367bf166 |
+
+## 具名被曝案例（可作 T2 训练集 seed）
+
+| 仓库 / 项目        | 情况                                         | fake star % |
+|----------------|----------------------------------------------|-------------|
+| Union Labs     | Runa Capital Q2 2025 ROSS Index 第 1 名，74,300 stars | 47.4%       |
+| FreeDomain     | 157,000 stars，168 watchers，watcher/star = 0.001 | 81.3% ghost |
+| openai-fm      | 3,000 stars，66% 疑似账号，median 账号年龄 116 天        | 66%         |
+| Shardeum       | 32,000 stars，fork/star = 0.022（vs 正常 0.235）   | 高度异常        |
+
+注：以上数据来自 Awesome Agents 调查报道，非 StarScout 官方 ground truth。
+
+## 已知黑名单账号
+目前无公开的"已知黑产账号"清单。StarScout 数据集含 301,000 疑似账号，但官方声明仅用于统计研究，不应用于点名。GitHub 自己的删除数据（57%–91%）是隐性黑名单，未公开。
+
+
+# 7. 关键引用链接
+
+1. **CMU/ICSE 2026 论文**（核心一手研究）：https://arxiv.org/html/2412.13459v2
+2. **StarScout 代码 + 数据集（Zenodo）**：https://zenodo.org/records/17009694
+3. **StarScout GitHub**：https://github.com/hehao98/StarScout
+4. **BleepingComputer 报道**：https://www.bleepingcomputer.com/news/security/over-31-million-fake-stars-on-github-projects-used-to-boost-rankings/
+5. **CMU 新闻稿**（2025）：https://www.cs.cmu.edu/news/2025/fake-github-stars
+6. **Awesome Agents 深度报道**（定价 + 案例）：https://awesomeagents.ai/news/github-fake-stars-investigation/
+7. **DEV.to 黑市经济分析**：https://dev.to/dev_tips/the-fake-github-economy-no-one-talks-about-stars-followers-and-5k-accounts-43pn
+8. **36kr（中文市场报道）**：https://eu.36kr.com/en/p/3777351039862789
+9. **HN 讨论（The black market）**：https://news.ycombinator.com/item?id=37990338
+10. **HN 讨论（4.5M fake stars）**：https://news.ycombinator.com/item?id=42540182
+11. **GitHub's fake star economy（4th path）**：https://www.the4thpath.com/2026/04/githubs-fake-star-economy-is-turning.html
+12. **FTC Consumer Review Rule 公告**：https://www.ftc.gov/news-events/news/press-releases/2024/08/federal-trade-commission-announces-final-rule-banning-fake-reviews-testimonials
+13. **StartupHub 2026 分析（账号老化战术）**：https://www.startuphub.ai/ai-news/cybersecurity/2026/github-fake-stars-reputation-as-a-service
+14. **ResearchGate 商家列表图**：https://www.researchgate.net/figure/A-non-exhaustive-list-of-GitHub-star-merchants_tbl1_387184488
+15. **Heath Dutton Jan 2025 快照**：https://gist.github.com/heathdutton/e09693d7f8b18df8df3061a57105b112

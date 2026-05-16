@@ -45,6 +45,7 @@ class AnalyzeResponse(BaseModel):
     verdict: str                  # "clean" | "suspicious" | "fake"
     verdict_label: str            # "Trusted" | "Mixed" | "Suspicious"
     summary: str
+    scores: dict[str, Any]        # account_anomaly_score / star_anomaly_score / ratio_signal
     evidence: dict[str, Any]
 
 
@@ -83,6 +84,7 @@ def api_analyze(req: AnalyzeRequest) -> AnalyzeResponse:
         verdict=result.get("verdict", "suspicious"),
         verdict_label=_VERDICT_LABELS.get(result.get("verdict", "suspicious"), "Mixed"),
         summary=result.get("evidence", {}).get("summary", ""),
+        scores=scores,
         evidence=result.get("evidence", {}),
     )
 

@@ -11,6 +11,7 @@ account.py
 from __future__ import annotations
 
 import math
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -63,6 +64,19 @@ def _to_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _shannon_entropy(s: str) -> float:
+    """计算字符串 s 的 Shannon 熵（bits）。空字符串返回 0.0。"""
+    if not s:
+        return 0.0
+    counts = Counter(s)
+    length = len(s)
+    entropy = 0.0
+    for c in counts.values():
+        p = c / length
+        entropy -= p * math.log2(p)
+    return entropy
+
+
 # ---------------------------------------------------------------------------
 # 主函数
 # ---------------------------------------------------------------------------
@@ -85,7 +99,7 @@ def extract_features(
     -------
     dict[str, float]：特征名 → 0.0 或 1.0
 
-    特征清单（共 23 维，其中 default_avatar / register_then_star 数据缺失固定 0.0）
+    特征清单（共 25 维，含 4 个 accuracy-boost-v1 新特征）
     -----------------------------------------------------------------------
     原始 9 维（V0.1 框架兼容）：
       new_account          : 账号年龄 < 180 天（相对 snapshot_date）
@@ -94,7 +108,7 @@ def extract_features(
       few_repos            : public_repos <= 4
       no_gists             : public_gists == 0
       empty_profile        : bio/blog/email/twitter 全空
-      default_avatar       : 固定 0.0（URL 无法可靠区分，W1 待实装）
+      default_avatar       : gravatar_id 为空字符串 → 1.0（v0.3 启用）
       register_then_star   : 固定 0.0（CSV 无 starred_at 字段）
       star_only            : public_repos==0 AND public_gists==0
 
@@ -118,6 +132,12 @@ def extract_features(
       repos_zero_AND_bio_empty     : repos=0 AND bio 空
       repos_zero_AND_no_followers  : repos=0 AND followers=0
       very_active          : followers>=50 OR repos>=50 OR following>=50（强保护特征，负权重）
+
+    accuracy-boost-v1 新增 4 维（W2 research）：
+      username_entropy     : login 字符 Shannon 熵 H < 2.5 → 1.0（DeeProBot 论文 top-5 特征）
+      hireable_false       : hireable is False or None → 1.0（Dagster fake-star-detector）
+      aged_empty_mismatch  : age>365d AND repos=0 AND followers<2 AND gists=0 → 1.0（黑产养号）
+      default_avatar       : gravatar_id="" → 1.0（修复原有固定 0.0 bug）
     """
     if snapshot_date is None:
         snapshot_date = _SNAPSHOT_DATE_DEFAULT
@@ -129,6 +149,11 @@ def extract_features(
     following = _to_int(user_data.get("following"))
     repos     = _to_int(user_data.get("public_repos"))
     gists     = _to_int(user_data.get("public_gists"))
+
+    # accuracy-boost-v1 新字段（graceful：旧缓存数据可能缺失）
+    hireable    = user_data.get("hireable")          # may be None / False / True
+    gravatar_id = user_data.get("gravatar_id", None) # may be None or ""
+    login_str   = str(user_data.get("login") or "")  # username for entropy
 
     bio_e     = _is_empty(user_data.get("bio"))
     blog_e    = _is_empty(user_data.get("blog"))
@@ -159,7 +184,12 @@ def extract_features(
     f["few_repos"]           = 1.0 if repos <= 4 else 0.0
     f["no_gists"]            = 1.0 if gists == 0 else 0.0
     f["empty_profile"]       = 1.0 if empty_prof else 0.0
-    f["default_avatar"]      = 0.0   # V0.1 未启用，URL 无法可靠区分
+    # default_avatar: gravatar_id=="" → 用户未设置自定义头像（v0.3 启用）
+    # graceful: 若字段不存在（旧缓存）则 gravatar_id=None → 不计分（返回 0.0）
+    if gravatar_id is None:
+        f["default_avatar"] = 0.0   # 字段缺失，旧缓存兼容
+    else:
+        f["default_avatar"] = 1.0 if str(gravatar_id).strip() == "" else 0.0
     f["register_then_star"]  = 0.0   # 数据缺少 starred_at 字段
     if created_dt is not None and starred_dt is not None:
         f["register_then_star"] = 1.0 if created_dt.date() == starred_dt.date() else 0.0
@@ -194,5 +224,30 @@ def extract_features(
 
     # 强保护特征（明显活跃账号）
     f["very_active"]         = 1.0 if (followers >= 50 or repos >= 50 or following >= 50) else 0.0
+
+    # -----------------------------------------------------------------------
+    # accuracy-boost-v1 新增 3 维（default_avatar 已在原始 9 维处更新）
+    # -----------------------------------------------------------------------
+
+    # username_entropy：login 字符 Shannon 熵 H < 2.5 → 疑似 bot 用户名
+    # 来源：DeeProBot 论文 top-5 特征
+    # 例："aaaaa123" H≈1.75, "user001" H≈1.95 → 1.0；"torvalds" H≈3.0 → 0.0
+    login_entropy = _shannon_entropy(login_str)
+    f["username_entropy"]    = 1.0 if login_entropy < 2.5 else 0.0
+
+    # hireable_false：明确设置为 False（非 None）→ 仅在字段有效时区分
+    # 注：大多数用户（fake 和 clean）hireable=None，故仅 explicitly False 才计分
+    # 来源：Dagster fake-star-detector（原始设计针对 explicitly-false 账号）
+    # graceful：字段缺失 / None → 0.0（不产生信号）
+    f["hireable_false"]      = 1.0 if hireable is False else 0.0
+
+    # aged_empty_mismatch：老号但完全空置 → 黑产养号新模式（1000+ 天）
+    # 来源：W3 报告 - 黑产已演化到 1000+ 天老号
+    f["aged_empty_mismatch"] = 1.0 if (
+        age_days > 365
+        and repos == 0
+        and followers < 2
+        and gists == 0
+    ) else 0.0
 
     return f

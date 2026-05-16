@@ -1,0 +1,33 @@
+# Voter 1 投票（准确率角度）
+
+## 排名
+
+1. **方案 B（9 分）：LightGBM 替代 log-odds**
+   W1 §2.A 明确写"GBM 在 tabular fraud 持续打败线性模型 5-15% F1"，W1 §6 建议 3 给出 Test A AUC 0.79 → 0.85+ 的量化预期。当前 log-odds 等价线性分类器，是天花板，方案 B 直接突破。BIMBAS（GBM, 仅 2,150 样本）已"与 SOTA 相当"，证明小数据下 GBM 也跑得动。最关键：能直接吃下方案 A 的新特征，复利效应最大。
+
+2. **方案 A（7 分）：零成本特征扩展**
+   W2 §5 给出每个特征的具体 AUC 增益估计：username_entropy +0.03、hireable_false +0.01、default_avatar +0.02、aged_empty_mismatch +0.02，合计 +0.08，理论 0.79 → 0.83-0.86（W2 §6 结论）。aged_empty_mismatch 直击 W3 §2 "median 账号年龄 1,000+ 天" 的 2025 新黑产模式，是当前 17 维特征的死角。default_avatar 修固定 0.0 bug 几乎稳赚。
+
+3. **方案 D（6 分）：比率信号**
+   W3 §4 给出强对比：操控仓库 fork/star <5%（正常 15-25%），watcher/star <0.1%（正常 2-5%），ghost% 28-81%（正常 ~1%）— 数量级差异。Union Labs fork/star=0.022 vs Flask 0.235，FreeDomain watcher/star=0.001。W1 §3 "Dagster heuristic precision 98%"印证 repo-level 启发优于 ML baseline。但这是 Layer 2 增强，对 Test A 瓶颈无直接帮助；且 W3 §4 提醒"HN viral launch 也会有 ghost spike"，FPR 控制待验证。
+
+4. **方案 C（4 分）：CopyCatch 协同检测**
+   W1 §6 建议 2 给"+10-15% recall"，W2 §4 称 register_then_star AND lockstep_overlap "几乎确定是黑产，FPR 近 0"。理论顶强，但 W3 §3 lockstep 参数 n≥50, m≥10, Δt=30d — antistar 单仓库场景账号规模可能撑不起聚类。仅作用于 Layer 2（已 0.949），对 Test A FAIL 风险（P=0.85→0.92）零贡献。准确率角度边际收益最低。
+
+## 综合推荐
+
+方案 B（LightGBM）+ 方案 A（特征扩展）组合潜力最大：B 提供模型上界突破，A 提供新信号；B 单独上预期 +0.06 AUC，A 喂给 B 预期再 +0.05-0.08（W2 §5 + W1 §6.3 叠加），合计 Test A AUC 0.79 → 0.88-0.92，唯一可能解决 P=0.85→0.92 缺口的路径。
+
+## 是否建议组合
+
+强烈建议 A+B 组合。A 的 4 个零成本特征是 B 的最佳燃料；W1 §3 明确"特征工程收益 > 模型架构收益"，但 W1 §6 也建议两者顺序实施。单做 A（仍是 log-odds 加权）会浪费 aged_empty_mismatch 这类非线性交互信号；单做 B 缺新特征，提升受限于现有 17 维信息量。D 留作 Layer 2 第二波；C 短期 ROI 最低。
+
+## 引用证据
+
+- "GBM 在 tabular fraud detection 上持续打败线性模型 5-15% F1" (W1 §2.A)
+- "Test A AUC 0.79 → 0.85+；Test B 应保持 0.94+" (W1 §6 建议 3)
+- "理论 AUC 上限估算（若实装 #1-#4）：layer1 AUC 0.79 → 0.83-0.86" (W2 §6 结论)
+- "username_entropy +~0.03 / hireable_false +~0.01 / default_avatar +~0.02 / aged_empty_mismatch +~0.02" (W2 §5)
+- "操控仓库 fork/star <5%（正常 15-25%）；ghost 28.7%-81.3% vs 真实 ~1%" (W3 §4)
+- "BIMBAS GBM 训练集仅 2,150 样本 — 小数据下 GBM+好特征 > 复杂架构" (W1 §3)
+- "register_then_star AND lockstep_overlap → FPR 接近 0" (W2 §4 结论)

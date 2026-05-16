@@ -16,7 +16,7 @@ import os
 import re
 
 from antistar.scrapers import github as _github_scraper
-from antistar.scrapers.github import fetch_stratified as _fetch_stratified
+from antistar.scrapers.github import fetch_stratified as _fetch_stratified, fetch_repo_metadata as _fetch_repo_metadata
 from antistar.scoring import layer2 as _layer2
 
 
@@ -112,7 +112,15 @@ def analyze(
             "或通过参数 github_token= 传入。"
         )
 
-    # c. 抓取 stargazers
+    # c. 抓取 repo metadata（比率信号：fork/star, watcher/star）
+    #    单次 GraphQL 请求，失败时 graceful 降级（不中断主流程）
+    repo_metadata: dict | None = None
+    try:
+        repo_metadata = _fetch_repo_metadata(repo_full, token=token)
+    except Exception:
+        repo_metadata = None  # graceful fallback: ratio_signal=0
+
+    # d. 抓取 stargazers
     _DEFAULT_TOTAL = 200  # n_early + n_recent (+ n_random if enabled) 默认合计
     if sampling == "stratified":
         # 当 starrer_limit 被用户调整时，按比例缩放 early/recent；
@@ -148,13 +156,13 @@ def analyze(
             "请使用 'stratified'（默认）或 'recent'。"
         )
 
-    # d. 提取 timestamps
+    # e. 提取 timestamps
     timestamps = [s.get("starred_at") for s in starrers]
 
-    # e. Layer 2 分析
-    result = _layer2.analyze_repo(starrers, timestamps)
+    # f. Layer 2 分析（传入 repo_metadata 启用比率信号）
+    result = _layer2.analyze_repo(starrers, timestamps, repo_metadata=repo_metadata)
 
-    # f. verdict
+    # g. verdict
     fr = result["fake_rate"]
     if fr < 0.20:
         verdict = "clean"
@@ -163,7 +171,7 @@ def analyze(
     else:
         verdict = "fake"
 
-    # g. summary
+    # h. summary
     n_sampled = result["total_stars_sampled"]
     n_windows = len(result["suspicious_windows"])
     top_accounts = result["suspicious_accounts"]
@@ -176,7 +184,9 @@ def analyze(
         f"{n_windows} anomalous time window(s) detected."
     )
 
-    # h. 组装返回（§ 1.2 schema）
+    # i. 组装返回（§ 1.2 schema）
+    _l2_scores = result.get("scores", {})
+    _l2_evidence = result.get("evidence", {})
     return {
         "repo": repo_full,
         "fake_rate": result["fake_rate"],
@@ -184,10 +194,13 @@ def analyze(
         "scores": {
             "account_anomaly_score": result["account_anomaly_score"],
             "star_anomaly_score": result["star_anomaly_score"],
+            "ratio_signal": _l2_scores.get("ratio_signal", 0.0),
         },
         "evidence": {
             "suspicious_accounts": result["suspicious_accounts"],
             "suspicious_windows": result["suspicious_windows"],
+            "fork_star_ratio": _l2_evidence.get("fork_star_ratio"),
+            "watcher_star_ratio": _l2_evidence.get("watcher_star_ratio"),
             "summary": summary,
         },
     }

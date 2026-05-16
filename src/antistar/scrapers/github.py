@@ -49,6 +49,8 @@ CACHE_PATH: Path = _THIS_FILE.parents[3] / "eval" / "cache.sqlite"
 _STARGAZERS_QUERY = """
 query($owner: String!, $name: String!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
+    forkCount
+    watchers { totalCount }
     stargazers(first: $first, after: $after, orderBy: {field: STARRED_AT, direction: DESC}) {
       totalCount
       pageInfo {
@@ -74,6 +76,8 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
           name
           company
           location
+          hireable
+          gravatarId
         }
       }
     }
@@ -85,6 +89,8 @@ query($owner: String!, $name: String!, $first: Int!, $after: String) {
 _STARGAZERS_QUERY_ORDERED = """
 query($owner: String!, $name: String!, $first: Int!, $after: String, $direction: OrderDirection!) {
   repository(owner: $owner, name: $name) {
+    forkCount
+    watchers { totalCount }
     stargazers(first: $first, after: $after, orderBy: {field: STARRED_AT, direction: $direction}) {
       totalCount
       pageInfo {
@@ -110,9 +116,22 @@ query($owner: String!, $name: String!, $first: Int!, $after: String, $direction:
           name
           company
           location
+          hireable
+          gravatarId
         }
       }
     }
+  }
+}
+"""
+
+# Lightweight query for repo-level ratio metadata only (no stargazer edges).
+_REPO_METADATA_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    stargazerCount
+    forkCount
+    watchers { totalCount }
   }
 }
 """
@@ -263,6 +282,8 @@ def _flatten_stargazer(edge: dict) -> dict:
         "company": node.get("company"),
         "location": node.get("location"),
         "starred_at": edge.get("starredAt"),  # 额外字段：star 时间（用于 PELT）
+        "hireable": node.get("hireable"),
+        "gravatar_id": node.get("gravatarId"),  # GraphQL camelCase → Python snake_case
     }
 
 
@@ -627,3 +648,106 @@ def _dedup_by_login(starrers: list[dict]) -> list[dict]:
             seen.add(login)
             out.append(s)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Repo 级 metadata 缓存（独立表）
+# ---------------------------------------------------------------------------
+
+def _get_connection_repo_metadata() -> sqlite3.Connection:
+    """返回已建立 repo_metadata_cache 表的连接。"""
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(CACHE_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS repo_metadata_cache (
+            repo_name  TEXT NOT NULL PRIMARY KEY,
+            fetched_at TEXT NOT NULL,
+            data       TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def _repo_metadata_cache_get(repo_name: str) -> Optional[dict]:
+    conn = _get_connection_repo_metadata()
+    row = conn.execute(
+        "SELECT data FROM repo_metadata_cache WHERE repo_name=?",
+        (repo_name,),
+    ).fetchone()
+    conn.close()
+    if row:
+        return json.loads(row[0])
+    return None
+
+
+def _repo_metadata_cache_put(repo_name: str, data: dict) -> None:
+    import datetime
+    conn = _get_connection_repo_metadata()
+    conn.execute(
+        "INSERT OR REPLACE INTO repo_metadata_cache VALUES (?, ?, ?)",
+        (repo_name, datetime.datetime.utcnow().isoformat(), json.dumps(data)),
+    )
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 仓库级 metadata 抓取（比率信号用：fork/star, watcher/star）
+# ---------------------------------------------------------------------------
+
+def fetch_repo_metadata(
+    repo_name: str,
+    token: Optional[str] = None,
+    use_cache: bool = True,
+) -> dict:
+    """
+    获取仓库级别的元数据，供比率信号（fork/star, watcher/star）计算使用。
+
+    Parameters
+    ----------
+    repo_name : 'owner/repo' 格式
+    token     : GitHub PAT；None → 从 GITHUB_TOKEN 环境变量读取
+    use_cache : True → 先查 SQLite 缓存（缓存无过期，适合 eval 批量跑）
+
+    Returns
+    -------
+    dict with keys:
+        total_stars    int  — stargazerCount（仓库真实 star 数，非抽样数）
+        total_forks    int  — forkCount
+        total_watchers int  — watchers.totalCount
+
+    Raises
+    ------
+    RuntimeError — GITHUB_TOKEN 未设置，或 repo 不存在 / 私有
+    """
+    if use_cache:
+        cached = _repo_metadata_cache_get(repo_name)
+        if cached is not None:
+            return cached
+
+    _token = token or os.environ.get("GITHUB_TOKEN")
+    if not _token:
+        raise RuntimeError(
+            "GITHUB_TOKEN 未设置。请在 eval/.env 中配置，或通过参数传入 token=。"
+        )
+
+    owner, name = _parse_repo(repo_name)
+    data = _gql_request(_token, _REPO_METADATA_QUERY, {"owner": owner, "name": name})
+
+    repo_data = data.get("repository")
+    if repo_data is None:
+        raise RuntimeError(
+            f"fetch_repo_metadata: repository {repo_name!r} 不存在或无权访问。"
+        )
+
+    result: dict = {
+        "total_stars": int(repo_data.get("stargazerCount") or 0),
+        "total_forks": int(repo_data.get("forkCount") or 0),
+        "total_watchers": int((repo_data.get("watchers") or {}).get("totalCount") or 0),
+    }
+
+    if use_cache:
+        _repo_metadata_cache_put(repo_name, result)
+
+    return result

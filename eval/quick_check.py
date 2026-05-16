@@ -253,7 +253,16 @@ def run_test_b(
             fake_rates.append(None)
             continue
 
-        result = layer2.analyze_repo(starrers)
+        # v0.3: 抓 repo metadata（fork/star、watcher/star 比率），让 ratio_signal gate 生效
+        # 否则 Test B 全走 else 分支只用 account_fake_rate（star_anomaly 不再 boost）
+        try:
+            repo_metadata = github_stargazers.fetch_repo_metadata(repo_name, use_cache=use_cache)
+            api_calls += 1
+        except Exception as e:
+            print(f"  [WARN] 抓 metadata 失败 {repo_name}: {e}（继续，ratio_signal=0）")
+            repo_metadata = None
+
+        result = layer2.analyze_repo(starrers, repo_metadata=repo_metadata)
         fake_rates.append(result["fake_rate"])
         print(f"  fake_rate={result['fake_rate']:.3f}  (label={'fake' if label == 1 else 'clean'})")
 

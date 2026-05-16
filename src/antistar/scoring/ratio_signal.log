@@ -1,0 +1,64 @@
+date: 2026-05-17
+changed_files:
+  - src/antistar/scrapers/github.py
+  - src/antistar/scoring/layer2.py
+  - src/antistar/api.py
+
+--- ratio_signal 计算逻辑 ---
+
+信号依据（W3 research 实测）:
+  - fork/star  真实仓库 15-25%  / 操控仓库 <5%
+  - watcher/star 真实仓库 2-5% / 操控仓库 <0.1%
+  - 铁证: Union Labs 0.022, FreeDomain 0.001, Shardeum 0.022 (fork/star)
+
+计算公式:
+  fork_star_ratio    = total_forks    / total_stars   (来自 repo_metadata)
+  watcher_star_ratio = total_watchers / total_stars   (来自 repo_metadata)
+
+  fork_contrib    = min(1.0, (0.05 - fork_star_ratio)    / 0.05) * 0.5   [仅 fork_star_ratio < 0.05 时]
+  watcher_contrib = min(1.0, (0.005 - watcher_star_ratio) / 0.005) * 0.5 [仅 watcher_star_ratio < 0.005 时]
+
+  ratio_signal = min(1.0, fork_contrib + watcher_contrib)   # 区间 [0, 1]
+
+  当 repo_metadata 为 None 或 total_stars == 0 时，ratio_signal = 0（graceful fallback）
+
+--- fake_rate 融合策略 ---
+
+  步骤1（现有逻辑不变）:
+    fake_rate = account_fake_rate
+    if star_anomaly_score > 0.5:
+        fake_rate = 0.7 * account_fake_rate + 0.3 * star_anomaly_score
+
+  步骤2（新增 ratio 融合）:
+    if ratio_signal > 0:
+        boosted = fake_rate * 0.7 + ratio_signal * 0.3
+        fake_rate = max(fake_rate, boosted)   # 取 max 防止 ratio 单独引入假阳性
+
+    fake_rate = clamp(fake_rate, 0.0, 1.0)
+
+  设计哲学:
+    - ratio_signal 只能上调 fake_rate，不能下调（max 保护）
+    - 权重 0.7/0.3 保守混合，避免单一信号过度放大
+    - 无 metadata 时完全降级到 baseline（Test B 不传 metadata 结果等同原有行为）
+
+--- API cost 估算 ---
+
+  每次 analyze() 新增 1 次 GraphQL 请求（_REPO_METADATA_QUERY）
+  该 query 仅取 stargazerCount / forkCount / watchers.totalCount，复杂度 ~1 point
+  fetch_stratified 原有 2-4 次请求，新增后约 3-5 次/repo
+
+  Test B (80 repos):
+    - 旧: ~160-320 API points
+    - 新: ~240-400 API points（约 +50 points，可接受）
+    - 缓存后重跑: 0 额外 API cost（repo_metadata_cache 独立表）
+
+--- TODO ---
+
+  - eval/quick_check.py Test B 当前未传 repo_metadata（layer2.analyze_repo 直接调用，
+    不经过 api.analyze）。ratio_signal 在 Test B 中为 0，baseline 行为不变。
+    如需 Test B 也享受 ratio_signal，需在 run_test_b 的循环里调用
+    github_stargazers.fetch_repo_metadata 并传给 layer2.analyze_repo。
+    优先级：低（当前 AUC=0.949 已健康，ratio_signal 主要影响边界案例）。
+
+  - 前端展示：api.py 输出已含 scores.ratio_signal / evidence.fork_star_ratio /
+    evidence.watcher_star_ratio，前端可直接消费，无需额外改动。

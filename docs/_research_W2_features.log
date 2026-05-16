@@ -1,0 +1,322 @@
+_research_W2_features.log
+deep web research — fake account / fake star 检测特征信息量分析
+日期: 2026-05-17
+研究员: Claude Sonnet 4.6 (agent)
+
+═══════════════════════════════════════════════════════════════
+1. 学术界 fake account 特征 importance 排名（top 20, 跨平台共识）
+═══════════════════════════════════════════════════════════════
+
+以下排名综合 Botometer (Varol et al.)、DeeProBot (Kudugunta & Ferrara)、
+StarScout (He et al., ICSE 2026)、Dagster 调查、AwesomeAgents 分析：
+
+rank  特征类别                   具体特征名                          来源
+----  ─────────────────────────  ──────────────────────────────────  ───────────
+ 1    [行为时序] register_then_star   注册日 == star 日（同一天）             Dagster, StarScout
+ 2    [行为时序] lockstep_overlap     与其他账号在同一天同一批 star 同一组 repo  StarScout/CopyCatch
+ 3    [活跃度]   total_events == 1   全站仅 1 个 WatchEvent（仅星了 1 repo）    StarScout
+ 4    [活跃度]   zero_all_activity   repos=0, gists=0, followers=0,
+                                     following=0, bio空, name空            Dagster, StarScout
+ 5    [比率]     fork_to_star_ratio  repo 粒度：forks / stars < 0.05         AwesomeAgents, Dev.to
+ 6    [比率]     watcher_to_star     repo 粒度：watchers / stars < 0.002     AwesomeAgents
+ 7    [账号资料] username_entropy    用户名字符熵（随机 hash 高熵）              DeeProBot, SNAM 2024
+ 8    [账号资料] no_avatar           使用默认 GitHub 头像（非自定义）            Dev.to, Dagster
+ 9    [账号资料] no_bio              bio 字段为空                              DeeProBot, Dagster
+10    [账号资料] no_email / no_twitter profile 所有社交链接为空                Dagster (exact match)
+11    [账号年龄] account_age_days    < 180 天（相对 snapshot）                 Dagster, AwesomeAgents
+12    [账号年龄] account_age_buckets 年龄 * 活跃度交叉：老账号但零 activity      AwesomeAgents insight
+13    [活跃度]   followers == 0      零 follower                              StarScout, AwesomeAgents
+14    [活跃度]   public_repos == 0   零 repo                                  Dagster, StarScout
+15    [活跃度]   hireable == false   未开启求职标志（GitHub 特有字段）            Dagster 代码 confirmed
+16    [内容]     bio_text_entropy    bio 文本语义熵 / 随机字符串检测              DeeProBot (GloVe+LSTM)
+17    [网络]     followers_quality   follower 自身也是低活跃账号（递归信号）       SybilFuse/SybilFlyover
+18    [行为时序] star_velocity_spike 单周 stars 暴涨 > 10x baseline             StarScout, AwesomeAgents
+19    [活跃度]   public_gists == 0   零 gist                                   antistar 已有
+20    [网络]     cross_campaign_reuse 同一账号出现在多个不同 repo 的 fake campaign  StarScout CopyCatch
+
+
+═══════════════════════════════════════════════════════════════
+2. antistar 当前 23 维特征评级
+═══════════════════════════════════════════════════════════════
+
+特征名                      评级            备注
+─────────────────────────  ─────────────  ─────────────────────────────────────
+new_account (age<180d)      已有 ✓          覆盖 rank#11
+few_followers (< 2)         已有 ✓          弱版本；rank#13 更严格
+few_following (< 2)         已有 ✓
+few_repos (<=4)             已有 ✓
+no_gists                    已有 ✓          rank#19
+empty_profile               已有 ✓          覆盖 rank#10（bio+blog+email+twitter）
+default_avatar              已有但固定 0.0   rank#8 未实装，数据短缺
+register_then_star          已有但稀有      rank#1 最高价值，需 starred_at 字段
+star_only                   已有 ✓
+followers_eq_zero           已有 ✓          rank#13
+repos_zero                  已有 ✓          rank#14
+no_name                     已有 ✓
+no_location                 已有 ✓
+account_very_new (<30d)     已有 ✓
+bio_only_empty              已有 ✓
+has_repos (保护)             已有 ✓
+has_following (保护)         已有 ✓
+has_followers (保护)         已有 ✓
+has_bio (保护)               已有 ✓
+star_only_AND_no_name       已有 ✓
+star_only_AND_empty_profile 已有 ✓
+star_only_AND_no_following  已有 ✓
+zero_all_activity           已有 ✓          rank#4 最强单账号信号
+very_low_activity           已有 ✓
+repos_zero_AND_no_name      已有 ✓
+repos_zero_AND_bio_empty    已有 ✓
+repos_zero_AND_no_followers 已有 ✓
+very_active (保护)           已有 ✓
+
+缺失但高价值（rank top-10 缺口）：
+  - username_entropy         缺失 ✗ (rank#7)
+  - no_avatar / default_avatar  数据缺失，固定 0.0 (rank#8)
+  - lockstep_overlap         缺失 ✗ (rank#2) — 需多账号联合分析
+  - total_events == 1        缺失 ✗ (rank#3) — 需 /events API
+  - hireable == false        缺失 ✗ (rank#15) — 在 /users/:user 响应中已有字段
+
+
+═══════════════════════════════════════════════════════════════
+3. 强烈推荐新增特征清单（按 ROI 降序）
+═══════════════════════════════════════════════════════════════
+
+ROI = 预期信息量 / 实施成本综合排序
+
+#1  username_entropy
+    ─────────────────
+    定义    : len(set(login)) / len(login) 或 Shannon entropy of login chars
+              也可用: login 含数字比例, login 长度, 是否全小写字母
+              启发: "qzwer9823k"、"user12345678" 等模式在 fake 账号中高发
+    数据源  : /users/:login 响应中 login 字段（已有）
+    预期信息量: HIGH — DeeProBot 实验中 screen_name_entropy 是 top-5 特征
+    实施成本: 0.5h（纯字符串计算，无新 API）
+    示例代码: entropy = len(set(login)) / len(login) if login else 0
+              username_numeric_ratio = sum(c.isdigit() for c in login) / len(login)
+
+#2  hireable_false
+    ─────────────────
+    定义    : user_data.get("hireable") is not True（None 或 False 均算）
+    数据源  : /users/:login 已有字段，CSV 中可能已有（待确认列名 "hireable"）
+    预期信息量: HIGH — Dagster 明确把 "hireable" 列入简单启发规则
+                真实开发者比 fake 账号更可能设置 hireable=true
+    实施成本: 0.5h（字段已在 user API 响应，只需解析）
+
+#3  no_avatar (default_avatar)
+    ─────────────────────────
+    定义    : avatar_url 包含 "avatars.githubusercontent.com/u/" 且
+              不包含自定义图片（GitHub 默认头像 URL 模式可识别）
+              具体: avatar_url 中是否含 "?v=4" 结尾但无 custom 子域
+              更可靠方法: user.gravatar_id == "" 且 avatar_url 含 "githubusercontent"
+    数据源  : /users/:login 已有字段 avatar_url, gravatar_id
+    预期信息量: HIGH — Dev.to 列为 3-red-flag 之一；Dagster 早期启发
+    实施成本: 1h（需实验验证 URL 区分逻辑；StarScout 数据集验证）
+
+#4  account_age_activity_mismatch
+    ──────────────────────────────
+    定义    : age_days > 365 AND followers == 0 AND repos == 0 AND bio空
+              （老账号但完全空白 — "aged & seasoned" 黑产账号特征）
+    数据源  : 已有字段组合（created_at + followers + repos + bio）
+    预期信息量: HIGH — AwesomeAgents 分析发现此模式在 blockchain fake 中占 19-36%
+                与 zero_all_activity 互补（后者不管账号年龄）
+    实施成本: 0.5h（组合已有字段，加一个交互特征）
+
+#5  register_then_star (已在代码中，但 starred_at 缺失)
+    ──────────────────────────────────────────────────
+    定义    : created_at.date() == starred_at.date()
+    数据源  : starred_at 在 /repos/:owner/:repo/stargazers（Accept: application/vnd.github.v3.star+json）
+              StarScout CSV 若包含 starred_at 列可直接使用
+    预期信息量: VERY HIGH — Dagster rank#1，"注册即 star，当天消失"
+    实施成本: 已有代码逻辑，问题在数据：
+              - 若 StarScout CSV 已有 starred_at: 0h（代码已处理）
+              - 若需 API 拉取: 每账号 1 API call，5000/hr 限制，
+                10000 账号 = ~2h API 时间
+
+#6  username_pattern_flags (组合特征)
+    ──────────────────────────────────
+    定义    3 个子特征：
+      username_all_lower_alpha_numeric : login 全部为 [a-z0-9] 且含数字尾缀
+      username_length_extreme          : len(login) > 15 或 < 4
+      username_no_separator            : login 不含 '-' 或 '_'（单串字符）
+    数据源  : login 字段（已有）
+    预期信息量: MEDIUM — Dev.to 明确提到 "adjective-noun-number 或 random string"
+    实施成本: 1h（正则，需在 StarScout 真实数据上验证 FPR）
+
+#7  total_starred_repos_count (star 行为密度)
+    ──────────────────────────────────────────
+    定义    : 账号 star 的 repo 总数（不仅仅针对目标 repo）
+    数据源  : /users/:login（返回 starred 数量字段…实际 GitHub API 不直接给出 total stars given）
+              需调用 /users/:login/starred?per_page=1 并读 Link header 的 last page number
+              OR: GHArchive/StarScout 数据集中的 actor_total_stars 衍生字段
+    预期信息量: HIGH — fake 账号通常 star 1-5 个 repo；正常用户数十至数百
+    实施成本: 2h（需额外 API call；1 call/user；5000/hr 限；批量可行）
+
+#8  events_diversity_score
+    ──────────────────────
+    定义    : /users/:login/events 返回的事件类型数量
+              fake 账号几乎只有 WatchEvent；真实账号有 PushEvent/IssuesEvent/PREvent
+              简化版: events_only_watch = (仅有 WatchEvent 或无其他事件类型)
+    数据源  : /users/:login/events（需新 API call）
+    预期信息量: HIGH — StarScout 低活跃度启发式核心依据
+    实施成本: 3h（1 call/user + 解析逻辑；每页最多 100 事件）
+    注      : API 只返回最近 90 天事件，老账号可能误报
+
+#9  starred_repos_topic_concentration (主题集中度)
+    ──────────────────────────────────────────────
+    定义    : 账号 starred repos 中，crypto/hack/malware 主题占比
+              或: 是否集中 star 同一 repo owner 的多个 repo（刷单模式）
+    数据源  : /users/:login/starred + /repos/:owner/:repo/topics（多次 API call）
+    预期信息量: MEDIUM — StarScout 发现 fake star 最多用于 phishing/crypto/AI
+    实施成本: HIGH (8h+，每账号 2-10 calls，API 配额消耗大)
+    建议    : 列入 W3 特征，先做 #1-#4
+
+#10 follower_quality_score (网络递归信号)
+    ──────────────────────────────────────
+    定义    : 抽样 N=5 个 follower，检查其 followers/repos/bio
+              如果 follower 自身也是 ghost 账号，加权累积
+    数据源  : /users/:login/followers + /users/:each_follower
+    预期信息量: HIGH（理论）— SybilFlyover 2022 验证
+    实施成本: VERY HIGH (5 call/user * N accounts = 25000+ calls for 5000 accounts)
+    建议    : 仅针对高置信度 borderline 账号做二次查询（layer2 特征）
+
+
+═══════════════════════════════════════════════════════════════
+4. 黑产账号 vs 跟风账号的"决定性区分特征"
+═══════════════════════════════════════════════════════════════
+
+区分依据来源：AwesomeAgents GitHub Fake Star Economy 深度报道 +
+StarScout 论文 Table 3 + Dagster 购星实验
+
+特征                        黑产账号           跟风账号（真实低活跃）
+──────────────────────────  ─────────────────  ──────────────────────────────
+register_then_star          YES（当天注册当天star）  NO（随机时间差）
+total_events == 1           YES（仅 WatchEvent）    NO（可能有 commit/fork）
+lockstep_overlap            YES（批量同天操作）      NO（随机独立）
+username_entropy (高熵)      YES（随机生成）         NO（人名/词组）
+no_avatar                   YES (70-90%)           NO (20-40%)
+hireable == null/false      YES                   混合（低质开发者也 false）
+zero_all_activity           YES (60-80%)           RARE (< 5%)
+followers_count == 0        YES (76-81%)           可能（35-50%也有）
+cross-campaign reuse        YES（同账号多次被用）     NO
+account age < 90 days       YES（廉价服务）          NO
+"aged" account (>365d)      YES（高价 $0.80-0.90/star 服务，人工养号）  NO
+
+结论：
+- "决定性" 区分特征组合 = register_then_star AND lockstep_overlap
+  → 两者同时为真时，几乎确定是黑产（FPR 接近 0）
+- 若仅依赖单账号静态特征：zero_all_activity 是最强单一信号
+- "aged & empty" (age>365 AND zero_all_activity) 是新增高价值信号，
+  专门针对高价黑产（现有 antistar 特征不能识别此类）
+
+
+═══════════════════════════════════════════════════════════════
+5. GitHub API 字段成本估算
+═══════════════════════════════════════════════════════════════
+
+端点                          每账号 calls  配额占用(5000/hr)  新特征收益
+────────────────────────────  ────────────  ──────────────────  ─────────────────────────────
+GET /users/:login             0 (已用)      0                  当前所有特征来源
+  → login, hireable,          —             —                  #2 hireable（零成本）
+    gravatar_id, avatar_url   —             —                  #3 default_avatar（零成本）
+    created_at, followers,    —             —                  #1 username_entropy（零成本）
+    public_repos, bio 等       —             —                  #4 aged_empty_mismatch（零成本）
+
+GET /users/:login/events      1             5000 usr/hr        #8 events_diversity（medium cost）
+  → 事件类型多样性              —             (10k usr = 2hr)    仅需首页 100 events
+
+GET /users/:login/starred     1             5000 usr/hr        #7 total_starred_count（medium）
+  (via Link header last page)  —            (10k usr = 2hr)
+
+GET /repos/:owner/:repo       多次          HIGH cost          #9 topic_concentration（high cost）
+  /topics                      —            (不推荐 W2 实施)
+
+GET /users/:login/followers   N*1           VERY HIGH          #10 follower_quality（layer2 only）
+  + /users/:each_follower      —            (不推荐批量)
+
+★ 零成本可立刻实装（已有 user API 响应字段）：
+  - username_entropy          →  +~0.03 AUC 估计
+  - hireable_false            →  +~0.01 AUC 估计
+  - default_avatar            →  +~0.02 AUC 估计（需验证 URL 逻辑）
+  - aged_empty_mismatch       →  +~0.02 AUC 估计
+
+★ 1 API call/user 可实装（medium cost）：
+  - register_then_star (starred_at)  →  +~0.05 AUC 估计（最高价值）
+  - events_diversity                 →  +~0.03 AUC 估计
+
+★ 不推荐 W2 实装（成本过高）：
+  - topic_concentration, follower_quality
+
+
+═══════════════════════════════════════════════════════════════
+6. 关键引用链接
+═══════════════════════════════════════════════════════════════
+
+[1] StarScout 论文 (ICSE 2026, He et al., CMU/NCSU/Socket)
+    https://arxiv.org/abs/2412.13459
+    https://arxiv.org/html/2412.13459v2
+
+[2] StarScout GitHub 实现
+    https://github.com/hehao98/StarScout
+
+[3] Dagster 购星实验 + 特征启发规则（明确列出 hireable/bio/email/twitter 等）
+    https://dagster.io/blog/fake-stars
+    https://github.com/dagster-io/fake-star-detector
+
+[4] AwesomeAgents GitHub Fake Star Economy 深度报道
+    （包含 zero_follower 76-81% 统计、fork_to_star 阈值 0.05）
+    https://awesomeagents.ai/news/github-fake-stars-investigation/
+
+[5] Dev.to: How to Spot Fake GitHub Stars（username pattern、3-red-flag 模型）
+    https://dev.to/alanwest/how-to-spot-fake-github-stars-before-they-burn-you-28op
+
+[6] DeeProBot: username_entropy / screen_name_entropy 作为 top 特征
+    https://link.springer.com/article/10.1007/s13278-022-00869-w
+
+[7] Botometer: 1200 维特征，7 分类器，Twitter bot detection
+    https://botometer.osome.iu.edu/
+    https://www.nature.com/articles/s41598-024-57227-3
+
+[8] SybilFlyover: 异构图 + follower_quality 递归信号
+    https://www.sciencedirect.com/science/article/abs/pii/S0950705122011315
+
+[9] Machine learning-based social media bot detection: comprehensive literature review
+    https://link.springer.com/article/10.1007/s13278-022-01020-5
+
+[10] CMU News on Fake GitHub Stars
+     https://www.cs.cmu.edu/news/2025/fake-github-stars
+
+[11] BleepingComputer: Over 3.1 million fake stars
+     https://www.bleepingcomputer.com/news/security/over-31-million-fake-stars-on-github-projects-used-to-boost-rankings/
+
+[12] GitHub API Rate Limits
+     https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+
+═══════════════════════════════════════════════════════════════
+结论摘要（for antistar W2 action items）
+═══════════════════════════════════════════════════════════════
+
+最高 ROI 行动（按 AUC 增益估计 / 实施成本排序）：
+
+1. [立刻，0.5h] username_entropy：login 字符熵 + 数字占比
+   → 零 API 成本，已有字段，学术有据（DeeProBot top-5）
+
+2. [立刻，0.5h] hireable_false：解析 hireable 字段（Dagster 明确启发规则）
+   → 零 API 成本，user JSON 已有此字段
+
+3. [立刻，1h]   aged_empty_mismatch：age>365d AND zero_all_activity
+   → 专门捕获"养号"黑产，现有特征的死角
+
+4. [立刻，1h]   default_avatar：解析 gravatar_id + avatar_url pattern
+   → Dev.to / Dagster 明确列为 3 大 red flag 之一
+
+5. [W3，2-3h]  register_then_star：需确认 StarScout CSV 是否含 starred_at
+   → 若有则 0h；若无则 1 API call/user，值得为此增加 enrichment 阶段
+
+6. [W3，3h]    events_diversity：/users/:login/events 首页
+   → StarScout 低活跃度启发式的核心逻辑，可验证现有 zero_all_activity 的替代实现
+
+理论 AUC 上限估算（若实装 #1-#4）：
+  当前 layer1 AUC 0.79 → 预期提升至 0.83-0.86（仅静态特征层）
+  若加入 register_then_star + events_diversity → 0.87-0.90
+  （对比 StarScout 整体检测 ~0.81 recall + 人工验证；antistar layer2 ML 已达 AUC 0.949）

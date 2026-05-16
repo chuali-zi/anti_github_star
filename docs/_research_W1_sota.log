@@ -1,0 +1,161 @@
+## _research_W1_sota.log — GitHub Fake Star / Bot Detection SOTA Survey
+Date: 2026-05-16 | Branch: experimental/stratified-stargazer-sampling
+
+---
+
+## 1. 学术 SOTA 表
+
+| 方法名 | 论文/来源 | 指标 | 数据集 | 公开代码 |
+|--------|-----------|------|--------|----------|
+| **StarScout** (CopyCatch + low-activity heuristic) | He et al., ICSE 2026, arXiv:2412.13459 | Recall repo=81.2%, account=76.0%; deletion proxy precision ~90% | GHArchive 2019-2024, 326M stars | ✅ github.com/hehao98/StarScout |
+| **Du et al. SVM classifier** | "Understanding Promotion-as-a-Service on GitHub", ACSAC 2020 | 未公开 AUC；从 1,023 honeypot 账号扩展识别 63,872 suspected accounts | GHArchive 2015-2019 | ❌ |
+| **Dagster fake-star-detector** (heuristic + clustering) | dagster.io/blog/fake-stars (2023, gray lit) | Precision 98%, Recall 85% (on known fakes) | 内部验证集 | ✅ github.com/dagster-io/fake-star-detector |
+| **Astronomer** (multi-factor trust score) | Ullaakut/astronomer (gray lit) | 无量化 AUC；单一评分信度有限 | 无公开基准 | ✅ github.com/Ullaakut/astronomer |
+| **BIMBAS** (Gradient Boosting on activity sequences) | J. Systems & Software 2024, SANER 2025 | 与 SOTA 相当（具体数字未公开在摘要） | 2,150 GitHub contributors | ✅ RABBIT CLI tool |
+| **SybilHunter** (hybrid graph + behavior) | Neurocomputing 2022 | AUC 0.945–0.954 | Weibo | ❌ |
+| **SybilGAT** (Graph Attention Network) | arXiv:2409.08631, Sep 2024 | "显著超越 SOTA"（数字在 full paper）| Twitter 269k nodes / 6.8M edges | 未明确 |
+| **Botometer / Botometer X** (Random Forest, 1500+ features) | Indiana Univ. / OSoMe | P=0.82, R=0.86 @ threshold 0.37 (Pew validation) | Labeled Twitter bots | ✅ botometer.osome.iu.edu |
+| **RoBERTa bot detection** (Twitter, multimodal) | 多篇 2024 论文 | ~98% accuracy on COVID-19 dataset | COVID-19 Twitter dataset | 多个开源实现 |
+| **TwiBot-22 top GNN** (Heterogeneous Relational Graph Transformer) | NeurIPS 2022 Datasets track | 35 baselines 比较；graph-based top-5 全优于 feature-based | 92M nodes, 170M edges Twitter | ✅ twibot22.github.io |
+
+**注**：GitHub fake star 领域尚无采用传统 ML + 标注集的高 AUC 论文；StarScout 是目前唯一大规模学术 peer-reviewed 工作，且采用启发式而非 ML 分类器。
+
+---
+
+## 2. 跨领域可借鉴关键技术（按可移植性排序）
+
+### A. 🥇 梯度提升（XGBoost / LightGBM / CatBoost）— 可移植性极高
+- **当前状态**：antistar 用 log-odds 加权 sigmoid；等价于线性分类器
+- **收益**：GBM 在 tabular fraud detection 上持续打败线性模型 5-15% F1
+- **迁移要求**：需要标注数据（～500+ 正负样本），antistar 现有 Test A/B 可作为初始标签集
+- 关键证据：LightGBM 在同类欺诈任务 ~7x 比 XGBoost 快训练；CatBoost F1=0.916 在信用卡欺诈
+
+### B. 🥈 CopyCatch / LockStep 协同检测 — 可移植性高
+- **思路**：找到在 Δt=30天 内联合给同一批仓库点星的账号群（≥50账号，≥10仓库，≥50%重叠）
+- **现状**：antistar 已有时间戳数据但未做跨账号协同分析
+- **收益**：StarScout 验证 precision ~90%，是最强的单一 recall 信号
+- **成本**：需要 bipartite graph 构建，O(n·k) 复杂度可接受
+
+### C. 🥉 低活跃度账号特征集（更精细化）— 可移植性高
+- StarScout 用单一特征（仅有 1 WatchEvent）；antistar 已有类似但可增加：
+  - 账号创建到首次 star 的间隔（< 24小时 = 强信号）
+  - 账号 star/fork 事件比 vs 其他事件（issue/PR/commit）比值
+  - 账号 email/bio 填写率（Dagster 用）
+- Du et al. (2020) SVM 用了账号特征但未公开权重
+
+### D. 多特征 Random Forest / GBM（Botometer 迁移）— 可移植性中
+- Botometer 用 6 类特征：user metadata, friends, content, sentiment, network, timing
+- GitHub 可用类比：followers/following 比、repo 数量、account age、contribution heat map
+- **注意**：Botometer 在非英语数据集上精度下降，GitHub 跨语言/地区问题类似
+
+### E. Heterogeneous GNN（SybilFlyover 风格）— 可移植性低
+- 需要大量带标签图结构；Twitter 已有 TwiBot-22，GitHub 缺同等规模基准
+- 实施成本高（PyTorch Geometric + 图构建 pipeline），见第 4 节评估
+
+---
+
+## 3. 特征 vs 架构 — 哪个收益大
+
+**结论：特征工程收益 > 模型架构收益（对当前 antistar 阶段）**
+
+证据：
+1. StarScout（纯规则）recall=81% vs 任何复杂 ML；在 GitHub 领域无标注数据时规则 outperform
+2. Botometer（Random Forest, 1500 特征）P=0.82/R=0.86；加入 GNN（TwiBot-22）top-5 全是图方法，但需要 92M 节点规模数据
+3. BIMBAS（GBM on activity sequences）效果与 SOTA 相当，但训练集仅 2,150 样本 — 说明小数据下 GBM+好特征 > 复杂架构
+4. 量化差距：从线性加权（antistar 现状 AUC~0.79-0.949）到 GBM 预期 +5-10% AUC，而 GNN 在 <10k 样本时不确定是否有增益
+5. Dagster heuristic（特征工程）precision 98% > 任何 ML baseline，因为领域特征（时间协同、低活跃）是强先验
+
+**对 antistar 的推论**：先扩展特征集（CopyCatch 协同 + 更细的账号信号），再尝试 LightGBM 替换线性加权，GNN 留最后阶段。
+
+---
+
+## 4. 图方法（GNN）— 值不值得
+
+| 维度 | 评估 |
+|------|------|
+| 潜在收益 | SybilHunter AUC 0.954 > feature-only；TwiBot-22 top-5 全是 graph-based |
+| 实施复杂度 | 高：需要构建 user-repo bipartite graph + PyG/DGL；mini-batch sampling；标注数据 |
+| GitHub 数据可用性 | 有 GHArchive 可构建图，但无标准化带标签 graph 数据集 |
+| 最小可行实现 | CopyCatch（已在 StarScout 开源）是图方法的"轻量替代"，不需 GNN 训练 |
+| 建议 | **近期不上 GNN**；先上 CopyCatch 逻辑（O(n)复杂度，有 reference 实现）可获得图方法大部分收益 |
+
+CopyCatch 估算成本：构建 6 个月滑动窗口 bipartite subgraph + 迭代聚类 = 约 500 行 Python，可在单机运行（StarScout 用 BigQuery 是为了全量，antistar 单仓库场景更简单）。
+
+---
+
+## 5. 时间序列检测 — PELT 替代或增强
+
+| 方法 | 类型 | 复杂度 | 适用场景 | 对 antistar 的适用性 |
+|------|------|--------|----------|---------------------|
+| PELT（当前） | Offline, 精确 DP | O(n) | 多 changepoint 回溯 | 已用；可配合 BIC 惩罚调参 |
+| BOCPD | Online, Bayesian | O(n²) worst | 实时检测，不确定性量化 | 小仓库 ok；大量星时计算代价高 |
+| CUSUM | Online, 序贯 | O(n) | 均值小偏移实时预警 | 补充 PELT 做早期预警 |
+| Isolation Forest on time features | Unsupervised | O(n log n) | 多变量时序异常 | 可作为 PELT 之后的"验证层" |
+| LSTM Autoencoder + iForest | Semi-supervised | 训练成本高 | 模式学习 + 全局离群 | 数据量 <50 个仓库时过拟合风险高 |
+
+**具体建议**：
+- 保留 PELT 作主 changepoint 检测器，将 penalty 参数从 fixed 改为 BIC-adaptive
+- 加 CUSUM 作为"早期预警"，检测小规模但持续的刷量（PELT 可能漏掉 slow ramp-up）
+- 在 changepoint 确认后，用 spike 时窗内账号的 low-activity 比例作为"锁定确认"（与 CopyCatch 结合）
+
+---
+
+## 6. 对 antistar 的具体可实施建议（按 ROI 排序）
+
+### 建议 1 — 【高 ROI】补充账号级细粒度特征 (Est. +5-8% AUC)
+当前 17 特征基础上增加：
+- `account_age_at_star_days`：创建到点星的天数（< 7天 = 强信号，StarScout/Dagster 均验证）
+- `star_to_other_event_ratio`：star 事件占该账号全部 GitHub 事件的比例（接近 1.0 = bot）
+- `same_day_star_count`：账号当天点星了多少仓库（批量操作）
+- `bio_completeness_score`：bio/email/location/company 填写率（Dagster: 空 bio 是强信号）
+- **成本**：GitHub API 已在获取 starred_at + user profile，大部分字段已有，改造成本低
+
+### 建议 2 — 【高 ROI】实现简化版 CopyCatch 协同检测 (Est. +10-15% recall)
+- 对每个分析仓库：取所有 stargazer，找 Δt=14天 内点星账号的"共同仓库重叠"
+- 若存在 ≥20 账号在 14 天内共同点了同 ≥3 个其他仓库 → 锁步信号
+- 输出：`lockstep_cluster_size` 和 `lockstep_overlap_ratio` 作为新特征
+- **成本**：约 200-300 行代码；需额外 API 调用获取 stargazers 的 starred repos（可批量化）
+
+### 建议 3 — 【中 ROI】用 LightGBM 替换手工 log-odds 加权 (Est. +3-7% AUC, Test A)
+- 将现有 17+ 特征 + 建议 1 新特征输入 LightGBM
+- 标注集：用 Test A/B 已知样本 + StarScout 输出的高置信度 fake repos 作为负样本
+- 目标：Test A AUC 0.79 → 0.85+；Test B 应保持 0.94+
+- **成本**：需构建标注数据集（~300-500 样本可训练），LightGBM 训练 <1 分钟
+- 注意：树模型对特征尺度不敏感，不需要归一化
+
+### 建议 4 — 【中 ROI】PELT penalty 自适应 + CUSUM 补充 (Est. 减少时间序列误报 20-30%)
+- 将 PELT 的 penalty 参数改为 `penalty = log(n) * sigma²`（BIC 形式），避免 small-n 仓库 over-detect
+- 添加 CUSUM 检测 ramp-up 型刷量（非突刺型），输出 `cusum_alarm_count` 特征
+- **成本**：修改现有时间序列模块，约 50 行代码
+
+### 建议 5 — 【低 ROI，长期】考虑 Heterogeneous GNN（条件：标注数据 >2000 样本）
+- 构建 user-repo bipartite graph，节点特征用建议 1 的账号特征
+- 使用 GraphSAGE 或 GAT（SybilGAT 方法）做节点分类
+- 预期 AUC 0.95+，但训练数据需求量大，短期内不满足条件
+- 先收集标注数据，6 个月后 revisit
+
+---
+
+## 7. 关键引用链接
+
+1. **StarScout 论文** (ICSE 2026, He et al.): https://arxiv.org/abs/2412.13459
+2. **StarScout 代码**: https://github.com/hehao98/StarScout
+3. **StarScout 全文 HTML**: https://arxiv.org/html/2412.13459v2
+4. **Du et al. 2020 (ACSAC, SVM on GitHub promoters)**: https://dl.acm.org/doi/10.1145/3427228.3427258
+5. **CopyCatch 原论文** (Beutel et al. WWW 2013): https://alexbeutel.com/papers/www2013_copycatch.pdf
+6. **Dagster fake-star-detector 博客 + 代码**: https://dagster.io/blog/fake-stars | https://github.com/dagster-io/fake-star-detector
+7. **Astronomer 工具**: https://github.com/Ullaakut/astronomer
+8. **BIMBAS / RABBIT** (GBM GitHub bot detection, JSS 2024): https://dl.acm.org/doi/10.1016/j.jss.2024.112287
+9. **Botometer X 主页**: https://botometer.osome.iu.edu/
+10. **Botometer 101 方法论** (PMC): https://pmc.ncbi.nlm.nih.gov/articles/PMC9391657/
+11. **TwiBot-22 基准** (NeurIPS 2022): https://arxiv.org/abs/2206.04564 | https://twibot22.github.io/
+12. **SybilGAT** (arXiv 2409.08631): https://arxiv.org/abs/2409.08631
+13. **SybilHunter** (Neurocomputing 2022, AUC 0.954): https://www.sciencedirect.com/science/article/abs/pii/S0925231222006373
+14. **BOCPD for time series** (Adams & MacKay): https://dl.acm.org/doi/10.1145/3795154.3795291
+15. **PELT vs CUSUM vs BOCPD 比较**: https://metricgate.com/blogs/changepoint-detection-methods/
+16. **LightGBM vs XGBoost fraud detection**: https://www.preprints.org/manuscript/202503.1199
+17. **Twitter bot detection survey 2025**: https://www.internationaljournalssrg.org/IJECE/paper-details?Id=922
+18. **Evolution of malicious bot detection survey** (2025): https://www.sciopen.com/article/10.23919/JSC.2025.0017
+
+---
+EOF

@@ -1,0 +1,58 @@
+# Voter 2 投票（ROI 角度）
+Date: 2026-05-17 | Branch: experimental/stratified-stargazer-sampling
+Baseline: Layer1 AUC 0.7982 (account-level) / Layer2 AUC 0.949 (repo-level, Test A PASS)
+
+## 实施清单矩阵
+
+| 方案 | 文件 | LOC 估算 | 新依赖 | 回归风险 |
+|---|---|---|---|---|
+| A 零成本特征 | `src/antistar/features/account.py` (新增 4 特征 ~30 LOC) + `src/antistar/scoring/_train_layer1_weights.py` 重训 + `layer1.py::_WEIGHTS` 4 条 + `scrapers/github.py` GraphQL 补 `hireable, gravatarId`（已有 `avatarUrl`） | ~80 | 无 | 低（仍是 log-odds 线性，新特征互补；可用 explain_account 回归测试） |
+| B LightGBM | `_train_layer1_weights.py` 重写训练逻辑 + 新建 `scoring/_model.pkl`/`_layer1_gbm.txt` + `layer1.py::score_account` 改 booster.predict + `pyproject.toml` 加 lightgbm + 评分确定性测试 | ~250 | **lightgbm + 二进制 wheel**（Win/Linux 不同；CI 复杂度↑；deploy 镜像变大 ~30MB） | 中-高（Test A 当前 PASS 是手调 _BIAS 校准；GBM 概率分布会变，下游阈值/Layer2 blending 0.7/0.3 全部需重校） |
+| C CopyCatch | 新建 `scoring/lockstep.py` (~300 LOC) + `scrapers/github.py::fetch_user_starred` 新端点 + 新增 SQLite 缓存表 + `layer2.py::analyze_repo` 集成 + 异步 rate-limit 处理 | ~500 | 无新 pkg，但 GitHub API 配额激增（每 starrer 1+ call，1000 starrer = 1000 calls，5000/hr 上限 = 12 min 单仓库，且每个 stargazer 还要查 starred → O(n·k) calls） | 中（独立模块可旁路；但若 fake_rate 融合权重设错会破坏 Test A） |
+| D 比率信号 | `scrapers/github.py::_STARGAZERS_QUERY*` 增加 `repository{ forks{totalCount} watchers{totalCount} }` 字段 + `scoring/layer2.py` 新增 `fork_star_ratio, watcher_star_ratio` 计算 + fake_rate 融合规则（类似 star_anomaly_score 那段） | ~100 | 无 | 低-中（只在 Layer2 加补充信号，可设为软融合不动 account 路径；融合阈值需小规模校准） |
+
+## 排名
+
+1. **方案 A（9 分）**：ROI = (+0.04~0.07 AUC) / (1.5h × 极低风险) ≈ **最高**。
+   - W2 报告明确给出零 API 成本估计：username_entropy +0.03、hireable +0.01、default_avatar +0.02、aged_empty +0.02，加和 +0.08 AUC（layer1 0.798 → 0.85+）。
+   - 4 个特征都是已有 user dict 字段（GraphQL 需补 `hireable` 一行）。
+   - 训练管线已存在，重训成本 = 改 features + 跑 `_train_layer1_weights.py` 一次。
+   - 完全确定性、纯函数、可单元测试。
+
+2. **方案 D（7 分）**：ROI = (+0.02~0.05 AUC, 强 precision 信号) / (2.5h × 低风险) ≈ **次高**。
+   - W3 明确：fork/star <0.05 与 watcher/star <0.001 是当前最可靠 post-star engagement 信号（Shardeum/FreeDomain 案例）。
+   - GraphQL 改动是单仓库 1 次 query 加字段，零额外 API。
+   - 缺点：是 repo 级特征，无法回填到 layer1 account 评分；仅强化 layer2 fake_rate。Test B (Layer2) 已 0.949 接近天花板，提升空间被压缩。
+
+3. **方案 B（4 分）**：ROI = (+0.03~0.07 AUC) / (3-4h × 中高风险) ≈ **中**。
+   - 学术收益真实（W1 §2A），但 antistar 当前是手调 _BIAS=-4.04 校准 Precision≥0.80，GBM 概率分布会推翻整个 Layer2 融合 (`0.7*account + 0.3*star`)，引发连锁回归。
+   - lightgbm 引入：增加 wheel/CI 矩阵复杂度，违反"V0.1 旧约束"的工程考量并不只是教条 — 部署+确定性更难保证（虽 deterministic=True 可设）。
+   - 应在 A 完成后再评估（A 已经能拿到 GBM 一半收益）。
+
+4. **方案 C（3 分）**：ROI = (+0.10~0.15 recall 理论) / (1 天 + API 配额 × 高风险) ≈ **最低**。
+   - W1/W3 推崇 CopyCatch 是因为它在 GHArchive 全量数据上 precision 90%；单仓库场景退化为 stargazer-by-stargazer 查 starred，API 成本爆炸（O(n·k)）。
+   - 5000/hr 配额对 10k stargazer 仓库 = 2+ 小时阻塞，违背"在线 analyze API"目标。
+   - 复杂度高、缓存层重写、错误模式多。短期 ROI 极差。
+
+## 新依赖风险评估（lightgbm）
+
+不值得引入：(1) baseline Layer1+Layer2 已 PASS Test A 且 AUC 0.949；(2) lightgbm wheel 在 Win/manylinux 多平台分发增加 CI 与 Docker 镜像负担；(3) GBM 黑盒化破坏 `explain_account()` 调试输出（当前 reasons 字段依赖逐特征 contribution，需替换为 SHAP，又是一个依赖）；(4) W1 §3 明确"特征工程收益 > 模型架构收益（对当前 antistar 阶段）"。
+
+## 回归风险评估
+
+- A：低。新增特征 + 重训得到新 _WEIGHTS/_BIAS dict；只要训练脚本固定 seed，输出确定。Test A 通过率取决于校准——保留旧 _BIAS 作 fallback 即可。
+- B：高。GBM 输出概率分布与 sigmoid(log-odds) 不一致，Layer2 阈值 0.5 + blending 0.7/0.3 全部失效，需重跑 Test A/B 调参。
+- C：中。新增模块旁路 Layer1，但 fake_rate 融合点是单点风险。
+- D：低-中。新增比率仅作为 layer2 额外信号；建议先做 ratio-only 实验，验证不退化再启用融合。
+
+## 综合推荐
+
+**方案 A**。最高确定性、最低工程成本、零新依赖、与 baseline 完全兼容。预期 layer1 AUC 0.798 → 0.85+，且不破坏 Test A PASS。
+
+## 实施顺序建议
+
+1. **先 A**（1.5h，本周内完成）：拿 +0.04~0.08 AUC，验证 Test A 仍 PASS。
+2. **再 D**（2.5h）：在 layer2 加 fork/watcher 比率融合，强化 Test B 鲁棒性（黑产高端服务专门攻击 account 特征，比率信号几乎无法伪造）。
+3. **B/C 暂缓**：等 A+D 落地后，若 Test A 仍 <0.85 再考虑 GBM；CopyCatch 留到批量离线分析场景（不是在线 analyze API）。
+
+字数：~590

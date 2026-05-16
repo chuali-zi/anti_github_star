@@ -209,6 +209,7 @@ def analyze_repo(
     starrers: list[dict],
     timestamps: list[str] | None = None,
     top_n_suspicious: int = 5,
+    repo_metadata: dict | None = None,
 ) -> dict:
     """
     对一个 repo 的 stargazer 列表进行聚合分析。
@@ -219,6 +220,9 @@ def analyze_repo(
     timestamps        : 可选 starred_at ISO 字符串列表（与 starrers 同序）。
                         若 starrers 自身有 starred_at 字段，可忽略此参数。
     top_n_suspicious  : 返回 Top-N 可疑账号数
+    repo_metadata     : 可选仓库级别元数据，用于比率信号计算。
+                        期望 keys: total_stars (int), total_forks (int), total_watchers (int)。
+                        缺失时降级为 ratio_signal=0（不影响 baseline 行为）。
 
     Returns
     -------
@@ -230,6 +234,8 @@ def analyze_repo(
         star_anomaly_score     float ∈ [0, 1]
         suspicious_accounts    list[{login, fake_prob, reasons}]
         suspicious_windows     list[{start, end, severity}]
+        scores                 dict — contains ratio_signal (float ∈ [0, 1])
+        evidence               dict — contains fork_star_ratio, watcher_star_ratio
     """
     _empty = {
         "fake_rate": 0.0,
@@ -239,6 +245,8 @@ def analyze_repo(
         "star_anomaly_score": 0.0,
         "suspicious_accounts": [],
         "suspicious_windows": [],
+        "scores": {"ratio_signal": 0.0},
+        "evidence": {"fork_star_ratio": None, "watcher_star_ratio": None},
     }
     if not starrers:
         return _empty
@@ -282,18 +290,56 @@ def analyze_repo(
     star_anomaly_score, suspicious_windows = _pelt_detect(parsed_dates, n)
 
     # ------------------------------------------------------------------
-    # e. fake_rate 融合：account + star 信号
-    #    基础：account_based_rate
-    #    若 star_anomaly_score > 0.5，适度上调 fake_rate
+    # e. 比率信号（repo_metadata 提供时）
+    #    fork/star 真实仓库 15-25% vs 操控 <5%
+    #    watcher/star 真实仓库 2-5%  vs 操控 <0.1%
     # ------------------------------------------------------------------
-    fake_rate = account_fake_rate
-    if star_anomaly_score > 0.5:
-        # 上调：blending，权重 0.7 账号 + 0.3 时间序列
-        fake_rate = 0.7 * account_fake_rate + 0.3 * star_anomaly_score
+    fork_star_ratio: Optional[float] = None
+    watcher_star_ratio: Optional[float] = None
+    ratio_signal: float = 0.0
+
+    if repo_metadata is not None and repo_metadata.get("total_stars", 0) > 0:
+        total_stars_repo = repo_metadata["total_stars"]
+        total_forks = repo_metadata.get("total_forks", 0)
+        total_watchers = repo_metadata.get("total_watchers", 0)
+
+        fork_star_ratio = total_forks / total_stars_repo
+        watcher_star_ratio = total_watchers / total_stars_repo
+
+        # 比率显著低于正常范围 → 加 fake 信号（各贡献 0-0.5，合计上限 1.0）
+        _ratio_contrib = 0.0
+        if fork_star_ratio < 0.05:
+            _ratio_contrib += min(1.0, (0.05 - fork_star_ratio) / 0.05) * 0.5
+        if watcher_star_ratio < 0.005:
+            _ratio_contrib += min(1.0, (0.005 - watcher_star_ratio) / 0.005) * 0.5
+        ratio_signal = min(1.0, _ratio_contrib)
+
+    # ------------------------------------------------------------------
+    # f. fake_rate 融合（v0.3 关键修复，参见 docs/_research_W3_blackmarket.log）
+    #
+    # ratio_signal 充当 "viral 真伪 gate"：
+    #   - fork/star 与 watcher/star 健康 (ratio_signal ≈ 0) → 真实 viral，star
+    #     时序突变 (star_anomaly) 不应 boost fake_rate（否则 facebook/react、
+    #     expressjs/express 这类爆款会被误判为 fake）
+    #   - fork/star 与 watcher/star 异常 (ratio_signal > 0.05) → 仓库可疑，
+    #     account + star + ratio 三路加权得到更稳健的 fake_rate
+    # ------------------------------------------------------------------
+    GATE_THRESHOLD = 0.05  # ratio_signal 阈值：超过即视为结构性可疑
+    if ratio_signal > GATE_THRESHOLD:
+        # 异常仓库：三路加权融合
+        fake_rate = (
+            0.6 * account_fake_rate
+            + 0.2 * star_anomaly_score
+            + 0.2 * ratio_signal
+        )
+    else:
+        # 健康仓库（fork/star、watcher/star 都在正常范围）：只信账号维度
+        # star_anomaly 不再上调 fake_rate，避免误伤真 viral launch
+        fake_rate = account_fake_rate
     fake_rate = max(0.0, min(1.0, fake_rate))
 
     # ------------------------------------------------------------------
-    # f. suspicious_accounts：Top-N（按 fake_prob 倒序）+ reasons
+    # g. suspicious_accounts：Top-N（按 fake_prob 倒序）+ reasons
     # ------------------------------------------------------------------
     indexed = sorted(
         enumerate(fake_probs), key=lambda x: x[1], reverse=True
@@ -336,4 +382,11 @@ def analyze_repo(
         "star_anomaly_score": star_anomaly_score,
         "suspicious_accounts": suspicious_accounts,
         "suspicious_windows": suspicious_windows,
+        "scores": {
+            "ratio_signal": round(ratio_signal, 4),
+        },
+        "evidence": {
+            "fork_star_ratio": round(fork_star_ratio, 4) if fork_star_ratio is not None else None,
+            "watcher_star_ratio": round(watcher_star_ratio, 4) if watcher_star_ratio is not None else None,
+        },
     }

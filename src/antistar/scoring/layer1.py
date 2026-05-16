@@ -1,15 +1,15 @@
 """
 scoring/layer1.py
 =================
-账号级假号评分器（Layer 1）V1.0。
+账号级假号评分器（Layer 1）V0.3（accuracy-boost-v1）。
 
 基于 StarScout 250101 数据训练的 Naive Bayes 对数几率模型。
 训练脚本：src/antistar/scoring/_train_layer1_weights.py（已运行，结果硬编码）
 
-特征维度（28 维，含保护特征）：
+特征维度（32 维，含保护特征 + 4 个 accuracy-boost-v1 新特征）：
   原始 9 维（V0.1 框架兼容）：
     new_account, few_followers, few_following, few_repos, no_gists,
-    empty_profile, default_avatar(0), register_then_star(0), star_only
+    empty_profile, default_avatar(v0.3 启用), register_then_star(0), star_only
   新增特征（提升 Precision）：
     followers_eq_zero, repos_zero, no_name, no_location, account_very_new,
     bio_only_empty
@@ -19,6 +19,8 @@ scoring/layer1.py
     star_only_AND_no_name, star_only_AND_empty_profile, star_only_AND_no_following,
     zero_all_activity, very_low_activity,
     repos_zero_AND_no_name, repos_zero_AND_bio_empty, repos_zero_AND_no_followers
+  accuracy-boost-v1 新增 4 维（W2 research）：
+    username_entropy, hireable_false, aged_empty_mismatch, default_avatar(已激活)
 
 公开 API：
   score_account(user_data)          → float ∈ [0, 1]
@@ -49,9 +51,11 @@ from antistar.features.account import extract_features
 
 # ---------------------------------------------------------------------------
 # 训练结果（由 _train_layer1_weights.py 实跑得到，勿手动修改）
-# 训练日期：2026-05-14
+# 训练日期：2026-05-17
 # 训练集：StarScout 250101，N=8194 fake + 9070 clean（seed=999）
-# 评估集：seed=42，100+100 → AUC=0.7982  P=0.8481  R=0.6700  F1=0.7486  PASS
+# 评估集：seed=42，100+100 → AUC=0.7991  P=0.8481  R=0.6700  F1=0.7486  PASS
+# 版本：V0.3（accuracy-boost-v1）新增 4 维：username_entropy, hireable_false,
+#         aged_empty_mismatch, default_avatar(修复 bug，基于 gravatar_id)
 # ---------------------------------------------------------------------------
 
 _WEIGHTS: dict[str, float] = {
@@ -62,8 +66,8 @@ _WEIGHTS: dict[str, float] = {
     "few_repos":                0.814471,
     "no_gists":                 0.174323,
     "empty_profile":            0.322811,
-    "default_avatar":           0.101547,   # V0.1 固定 0，权重实际不起作用
-    "register_then_star":       0.101547,   # V0.1 固定 0，权重实际不起作用
+    "default_avatar":          -0.000012,   # v0.3 启用：gravatar_id=""；StarScout 数据中几乎全部为空（无区分力）
+    "register_then_star":       0.101547,   # 数据缺失，权重实际不起作用
     "star_only":                1.694069,
     # 新增特征（提升 Precision）
     "followers_eq_zero":        0.658682,
@@ -87,6 +91,10 @@ _WEIGHTS: dict[str, float] = {
     "repos_zero_AND_no_name":   1.844900,
     "repos_zero_AND_bio_empty": 1.707872,
     "repos_zero_AND_no_followers": 1.886939,
+    # accuracy-boost-v1 新增 3 维（default_avatar 已在原始 9 维更新）
+    "username_entropy":        -0.047276,   # DeeProBot top-5；StarScout 数据中区分力有限
+    "hireable_false":           0.101547,   # Dagster fake-star-detector；explicitly False（稀少）
+    "aged_empty_mismatch":      1.797681,   # 黑产养号：age>365d 且完全空置
 }
 
 # bias = log(n_fake/n_clean) + calibration_offset
