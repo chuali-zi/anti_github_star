@@ -1,0 +1,455 @@
+# R3 — FastAPI 异步架构 + 任务队列 + 前端进度反馈
+# 研究日期: 2026-05-16
+# 分支: experimental/stratified-stargazer-sampling
+# 范围: 不实施修复，纯研究输出
+
+---
+
+## 1. async 改造的真实速度收益
+
+### 1.1 当前架构瓶颈
+
+`server.py` 的 `api_analyze` 是 `def`（sync），FastAPI 通过 anyio
+`to_thread.run_sync` 放进 threadpool 运行。
+
+Starlette/anyio 默认 threadpool 上限 = **40 tokens**（含 endpoint handler +
+sync dependencies + BackgroundTasks）。40 个并发请求后，第 41 个请求在事件
+循环等待线程释放——但这对 antistar 单用户场景不是核心问题。
+
+核心问题是：`fetch_stratified` 内部的三个抓取层**串行**运行：
+
+```
+Step 1: ASC early  →  N 页 × (GraphQL_RTT + 0.5s sleep)
+Step 2: DESC recent → M 页 × (GraphQL_RTT + 0.5s sleep)
+Step 3: random offset → 翻页 + rand batch → K 页 × (GraphQL_RTT + 0.5s sleep)
+```
+
+对于 n_early=100, n_recent=50, n_random=50（各需 1-2 次 GQL 请求）：
+- 每次 GQL 请求 RTT ≈ 300-800ms（GitHub 全球 CDN）
+- sleep_between_pages = 0.5s
+- 典型页数：early=1页(100条)，recent=1页(50条)，random=offset翻页1-2次+1页
+
+估算串行时间：
+  Step1: 1 请求 × 1s + 0pages_sleep = ~0.5-1s
+  Step2: 1 请求 × 1s = ~0.5-1s
+  Step3: offset 翻页 1-2 次 × 1.5s + rand 1 请求 × 1s = ~2-4s
+  总计串行: ~3-6s（仅网络层，不含评分计算）
+
+### 1.2 asyncio.gather 三层并发的收益
+
+Step1(ASC early) 和 Step2(DESC recent) 完全独立，可并发：
+
+```
+并发: gather(Step1, Step2)  →  max(Step1, Step2) ≈ ~0.5-1s
+串行: Step1 + Step2         →  ~1-2s
+```
+
+Step3(random) 依赖 Step1 返回的 `total_count`，**无法与 Step1 完全并发**。
+但 Step3 内部的 offset 翻页逻辑（`_cursor_for_offset`）是独立 GQL 请求，
+可与 Step2 并发：
+
+```
+改造后:
+  阶段A: gather(Step1_early, Step2_recent)  →  ~0.5-1s
+  阶段B: Step3_random（依赖 Step1 的 total_count）→  ~1-2s
+  总计: ~1.5-3s  (节省约 50%)
+```
+
+更激进的改造（仅估算，不实施）：
+  - `_cursor_for_offset` 翻页改为 async，内部多页可批量并发
+  - `_gql_request` 改 httpx.AsyncClient，复用 TCP 连接池
+  - 理论压缩: 3-6s → 1-2s（网络层节省 60-70%）
+
+### 1.3 httpx.AsyncClient vs requests
+
+| 维度 | requests (当前) | httpx.AsyncClient |
+|------|----------------|-------------------|
+| 并发模型 | 同步阻塞，每请求占 threadpool | 协程，事件循环不阻塞 |
+| 连接复用 | 需手动 Session | AsyncClient 自动连接池 |
+| 与 FastAPI 集成 | 需 sync def | 可在 async def 直接 await |
+| 迁移成本 | — | API 高度兼容，约 20 行改动 |
+| GitHub API 兼容 | 完全支持 | 完全支持 |
+
+改为 `httpx.AsyncClient` 后，GQL 请求可直接 `await`，不再消耗 threadpool token，
+释放 Starlette 线程给其他并发请求使用。
+
+---
+
+## 2. 五种任务队列方案矩阵
+
+### 方案总览
+
+| 方案 | 核心机制 | 新增依赖 | LOC估算(后端) | LOC估算(前端) | UX质量 | 部署复杂度 |
+|------|---------|---------|-------------|-------------|--------|-----------|
+| A. 同步 POST keepalive | 现状维持 | 无 | 0 | 5-10 | 差（用户干等） | 极低 |
+| B. POST→202 + GET poll | BackgroundTasks + dict | 无 | ~60 | ~50 | 中（轮询延迟） | 低 |
+| C. SSE 流式推送 | EventSourceResponse | sse-starlette | ~80 | ~60 | 好（实时推送） | 低 |
+| D. WebSocket | starlette WebSocket | 无（内置） | ~100 | ~80 | 好（双向） | 中 |
+| E. Celery + Redis | 消息队列 + worker | Redis + Celery | ~200 | ~50 | 极好（工业级） | 高 |
+
+### 方案 A：现状（同步 POST + 浏览器等待）
+
+**已知问题：**
+- 浏览器无 fetch timeout，用户看到"Analyzing…" 30s-2min 无任何变化
+- 如果代理或 CDN 有 60s 连接超时，请求静默失败
+- 单 uvicorn worker 默认 HTTP keepalive 会维持连接
+
+**LOC 改动：** 前端加 AbortSignal.timeout(120_000) 约 5 行，成本极低但 UX 改善
+仅限于超时报错，不解决"用户以为卡死"问题。
+
+### 方案 B：POST→202 + 轮询（推荐·最小工作量）
+
+**流程：**
+```
+Client POST /api/analyze → 202 + {"task_id": "uuid4"}
+Client GET  /api/task/{id} (每 2s) → {"status":"running","progress":40}
+                                   → {"status":"done","result":{...}}
+```
+
+**后端关键设计：**
+- in-memory dict `tasks: dict[str, TaskState]` — 单进程，重启丢失
+- BackgroundTasks 启动 `analyze` 任务，回写进度到 dict
+- 进度粒度：4 个阶段（抓取early / 抓取recent / 抓取random / 评分）
+- 任务过期清理：可用 asyncio.create_task + asyncio.sleep(3600) 定时删除
+
+**已知局限：**
+- 单 uvicorn worker：重启丢任务（开发阶段可接受）
+- 高并发：40 threadpool token 共享（antistar 小流量不是问题）
+- 轮询频率 vs 延迟 trade-off：1s 轮询 = 每用户每分钟 60 req
+
+**估算 LOC：**
+- 后端：~60 行（task model + 2 个新 endpoint + background_tasks 集成）
+- 前端：~50 行（poll loop + 进度 UI + cancel button）
+
+### 方案 C：SSE 流式推送（推荐·中等工作量）
+
+**FastAPI 原生 SSE（v0.135.0+）已内置 `EventSourceResponse`：**
+```python
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+```
+
+**流程：**
+```
+Client GET /api/analyze/stream?repo=owner/repo
+Server yield {"stage":"fetching_early","pct":10}
+Server yield {"stage":"fetching_recent","pct":30}
+Server yield {"stage":"scoring","pct":70}
+Server yield {"stage":"done","pct":100,"result":{...}}
+```
+
+**内置最佳实践（FastAPI 0.135.0+）：**
+- 自动 Keep-alive ping（每 15s comment，防止代理超时）
+- 自动设置 `Cache-Control: no-cache`
+- 自动设置 `X-Accel-Buffering: no`（Nginx 缓冲防护）
+- 支持 `Last-Event-ID` 断线重连
+
+**优势 vs 轮询：**
+- 零轮询开销，服务端推送即时到达
+- 前端使用 `EventSource` API（原生，无需库）或 `@microsoft/fetch-event-source`
+  （支持 POST + 自定义 headers，适合带 auth 的场景）
+- 单连接复用，比 60 次 GET 轮询节省 HTTP overhead
+
+**注意事项：**
+- SSE 占用一个 HTTP 长连接，uvicorn 单 worker 下多用户并发会累积连接
+- 前端需检查 `EventSource` 不支持 POST，如需 POST 体传参需用 `fetch-event-source` 库
+
+**估算 LOC：**
+- 后端：~80 行（改 api_analyze 为 async generator + EventSourceResponse）
+- 前端：~60 行（EventSource handler + 进度条 + 结果渲染）
+
+### 方案 D：WebSocket
+
+对 antistar 场景（单向进度推送）**过度设计**。
+WebSocket 双向特性在此无用，但部署复杂度更高（nginx ws_upgrade，多 worker 需粘性会话）。
+不推荐。
+
+### 方案 E：Celery + Redis
+
+**适合场景：** 多用户并发、任务持久化、retry 逻辑、跨进程分布
+**antistar 当前场景不需要：** 单机、低并发、无持久化需求
+**引入成本：**
+- docker-compose 新增 redis service
+- celery worker 进程独立启动
+- 任务结果 TTL 管理
+- 不推荐用于当前阶段
+
+---
+
+## 3. 推荐架构（按工作量分级）
+
+### 3.1 最小工作量方案（~2h）：前端超时 + 阶段文案
+
+**不动后端代码，仅改前端：**
+1. `AbortSignal.timeout(150_000)` 防止无限等待（150s 超时报清晰错误）
+2. 静态阶段文案轮播：每 10s 切换提示词
+   - 0-10s：「正在抓取早期 starrer…」
+   - 10-20s：「分析最近 starrer 分布…」
+   - 20-30s：「采样中间时段账号…」
+   - 30s+：「评分账号可信度，请稍候…」
+3. 简单 spinner 或 pulse 动画替代静态 "Analyzing…"
+
+**收益：** 用户知道系统在工作，有时间预期，有超时保护。
+**LOC：** 前端约 30 行。
+
+### 3.2 中等工作量方案（~1-2d）：SSE 流式进度
+
+**后端：** 改 `api_analyze` 为 async generator + SSE endpoint
+- 新增 `/api/analyze/stream`（GET 或 POST，SSE）
+- 保留 `/api/analyze`（POST JSON，向后兼容）
+- 在 `fetch_stratified` 内通过 callback/queue 回传进度事件
+  （或：server.py 包装层分别调用 3 层抓取，每层完成后 yield event）
+
+**前端：** 用 EventSource 或 fetch-event-source
+- 实时进度条（CSS width 从 0 到 100%）
+- 阶段文案更新（由 server event 驱动，非前端轮播）
+- 分析完成后渲染结果
+
+**收益：** 实时反馈，无轮询开销，用户体验接近 OpenAI streaming。
+
+### 3.3 完整方案（~1w）：async 改造 + SSE + SQLite task store
+
+1. **scraper 层全 async：** `requests` → `httpx.AsyncClient`，三层改为两阶段并发
+2. **server 层：** `def api_analyze` → `async def`，直接 await scraper
+3. **SSE endpoint** 内联进度事件（yield after each stage）
+4. **SQLite task store：** 持久化任务状态（重启不丢），带 TTL 清理
+5. **前端：** 完整进度 UI + cancel 按钮 + 断线重连（EventSource 自动重连 + Last-Event-ID）
+
+---
+
+## 4. 代码骨架示意（伪代码，不实施）
+
+### 4.1 方案 B：POST→202 + 轮询
+
+```python
+# backend (server.py 新增)
+from uuid import uuid4
+from fastapi import BackgroundTasks
+import asyncio
+
+tasks: dict[str, dict] = {}
+
+@app.post("/api/analyze", status_code=202)
+async def api_analyze_submit(req: AnalyzeRequest, bg: BackgroundTasks):
+    task_id = str(uuid4())
+    tasks[task_id] = {"status": "pending", "progress": 0, "result": None}
+    bg.add_task(_run_analyze, task_id, req.repo, req.starrer_limit)
+    return {"task_id": task_id}
+
+def _run_analyze(task_id: str, repo: str, limit: int):
+    tasks[task_id]["status"] = "running"
+    tasks[task_id]["progress"] = 10
+    # ... call analyze(), update progress at each stage ...
+    tasks[task_id]["status"] = "done"
+    tasks[task_id]["result"] = result
+
+@app.get("/api/task/{task_id}")
+def get_task(task_id: str):
+    t = tasks.get(task_id)
+    if not t:
+        raise HTTPException(404)
+    return t
+```
+
+```javascript
+// frontend: poll loop
+async function startAnalysis(repo) {
+  const r = await fetch('/api/analyze', { method:'POST', body: JSON.stringify({repo}) });
+  const { task_id } = await r.json();
+  await pollTask(task_id);
+}
+
+async function pollTask(id) {
+  while (true) {
+    const r = await fetch(`/api/task/${id}`);
+    const t = await r.json();
+    updateProgressBar(t.progress);
+    if (t.status === 'done') { applyResult(t.result); break; }
+    if (t.status === 'error') { showError(t.error); break; }
+    await new Promise(res => setTimeout(res, 2000));  // 2s interval
+  }
+}
+```
+
+### 4.2 方案 C：SSE 流式推送
+
+```python
+# backend
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+import json
+
+@app.get("/api/analyze/stream")
+async def api_analyze_stream(repo: str, limit: int = 200):
+    async def generate():
+        yield ServerSentEvent(data=json.dumps({"stage":"fetching_early","pct":5}), event="progress")
+        early = await fetch_early_async(repo, limit)          # async 改造后
+
+        yield ServerSentEvent(data=json.dumps({"stage":"fetching_recent","pct":35}), event="progress")
+        recent = await fetch_recent_async(repo, limit)
+
+        yield ServerSentEvent(data=json.dumps({"stage":"fetching_random","pct":55}), event="progress")
+        rand = await fetch_random_async(repo, limit)
+
+        yield ServerSentEvent(data=json.dumps({"stage":"scoring","pct":80}), event="progress")
+        result = score(early + recent + rand)
+
+        yield ServerSentEvent(data=json.dumps({"stage":"done","pct":100,"result": result}), event="done")
+
+    return EventSourceResponse(generate())
+```
+
+```javascript
+// frontend
+const es = new EventSource(`/api/analyze/stream?repo=${encodeURIComponent(repo)}`);
+es.addEventListener('progress', (e) => {
+  const { stage, pct } = JSON.parse(e.data);
+  updateProgressBar(pct);
+  updateStageLabel(stage);
+});
+es.addEventListener('done', (e) => {
+  const { result } = JSON.parse(e.data);
+  applyResult(result);
+  es.close();
+});
+es.onerror = (e) => { showError('stream error'); es.close(); };
+```
+
+---
+
+## 5. 前端配套改造清单
+
+### 5.1 立即可做（不依赖后端改动）
+
+- [ ] **AbortSignal.timeout(150_000)**：防浏览器无限等待
+  ```javascript
+  const resp = await fetch('/api/analyze', {
+    method: 'POST',
+    signal: AbortSignal.timeout(150_000),  // 150s 超时
+    ...
+  });
+  ```
+  错误处理：`if (e.name === 'TimeoutError') showError('分析超时，请稍后重试');`
+
+- [ ] **阶段文案轮播**（纯前端，setInterval）：
+  ```javascript
+  const STAGES = [
+    [0,   '正在抓取早期 starrer…'],
+    [10,  '分析最近 starrer 分布…'],
+    [20,  '采样中间时段账号…'],
+    [30,  '评分账号可信度，请稍候…'],
+    [50,  '计算时序异常指标…'],
+    [70,  '聚合综合评分…'],
+  ];
+  // 每 10s 推进一条（不依赖后端实际进度）
+  ```
+
+- [ ] **CSS pulse 动画替换静态文字**：
+  ```css
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50%       { opacity: 0.5; }
+  }
+  .analyzing-text { animation: pulse 1.5s ease-in-out infinite; }
+  ```
+
+- [ ] **假进度条（fake progress bar）**：
+  ```javascript
+  // 0→90% 在 60s 内线性增长，完成时跳到 100%
+  // 避免误导用户准确进度，但缓解"卡死感"
+  ```
+
+### 5.2 配合 方案 B（轮询）的前端改动
+
+- [ ] **轮询循环** + **动态进度百分比**（见 4.1 骨架）
+- [ ] **Cancel 按钮**：调用 `controller.abort()`，同时通知后端（可选 DELETE /api/task/{id}）
+- [ ] **进度条** `<div class="progress-bar" style="width: {pct}%">`，CSS transition 平滑过渡
+- [ ] **阶段文案由服务端驱动**（`t.stage` 字段），替代前端轮播
+
+### 5.3 配合 方案 C（SSE）的前端改动
+
+- [ ] 用 `EventSource` 替换 `fetch`（GET SSE）
+  - 或 `@microsoft/fetch-event-source`（支持 POST + headers）
+- [ ] `progress` event handler 更新进度条 + 文案
+- [ ] `done` event handler 调用 `applyResult()` + `es.close()`
+- [ ] `error` handler + `es.close()` 防止无限重连
+- [ ] 动画升级：loading 期间显示 shimmer 骨架占位卡片（3 个指标框 shimmer）
+  ```css
+  @keyframes shimmer {
+    0%   { background-position: -200% 0; }
+    100% { background-position: 200% 0; }
+  }
+  .skeleton {
+    background: linear-gradient(90deg,
+      var(--cream-3) 25%, var(--cream-2) 50%, var(--cream-3) 75%);
+    background-size: 200% 100%;
+    animation: shimmer 1.5s infinite;
+    border-radius: 8px;
+  }
+  ```
+
+### 5.4 通用 UX 改进（任何方案均适用）
+
+- [ ] **时间预估文案**：分析开始后 5s 显示「通常需要 30 秒到 2 分钟」
+- [ ] **完成动画**：结果出现时用 fadeIn + transform translateY(10px→0)
+- [ ] **重试按钮**：超时/错误时显示，而非仅文字提示
+
+---
+
+## 6. 业界长任务 API 模式（参考）
+
+| 产品/场景 | 模式 | 细节 |
+|-----------|------|------|
+| OpenAI GPT-4 streaming | SSE (`stream=true`) | `data: {...delta...}\n\ndata: [DONE]\n\n` |
+| Vercel AI SDK 5 | SSE（统一标准） | 支持 OpenAI/Anthropic/Gemini，Nginx buffering 防护 |
+| GitHub Actions logs | HTTP polling | `GET /repos/{}/actions/runs/{}/logs`，202→轮询 |
+| Vercel deployments | SSE + fallback polling | EventSourceResponse，长时间部署降级轮询 |
+| Anthropic Claude API | SSE streaming | `event: content_block_delta` + `event: message_stop` |
+
+**通用模式总结：**
+- < 5s：同步 POST，直接返回结果
+- 5-60s：SSE 流式（已成为 AI API 行业标准）
+- > 60s / 多步骤：202 + 轮询，或 SSE + 心跳保活
+- 跨进程/多 worker：消息队列（Celery/Redis/BullMQ）
+
+---
+
+## 7. antistar 具体建议（优先级排序）
+
+**P0（本周，~2h）：** 前端加 `AbortSignal.timeout(150_000)` + 阶段文案轮播 + CSS pulse
+  - 零后端改动，解决"用户以为卡死"核心问题
+  - 文件: `frontend/index.html`，`setLoading` 函数附近
+
+**P1（下个迭代，~1d）：** 方案 B（POST→202 + 轮询）
+  - 后端 ~60 LOC，前端 ~50 LOC
+  - 进度精度：4 个阶段 × 25%，足以满足用户预期
+  - 风险：单 worker 内存 dict，重启丢任务（开发阶段可接受）
+
+**P2（完整方案，~2-3d）：** 方案 C（SSE）+ scraper 层 async 改造
+  - `requests` → `httpx.AsyncClient`，三层改为两阶段并发
+  - 预计网络层节省 50-60%，总耗时从 30-60s → 15-30s
+  - FastAPI 0.135.0+ 内置 SSE，`pip install` 无需额外依赖
+
+**不推荐（当前阶段）：** WebSocket、Celery + Redis
+  - 复杂度/收益比不合理，antistar 当前是单机低并发场景
+
+---
+
+## 8. 引用链接
+
+- [FastAPI Background Tasks](https://fastapi.tiangolo.com/tutorial/background-tasks/)
+- [FastAPI Server-Sent Events](https://fastapi.tiangolo.com/tutorial/server-sent-events/)
+- [Starlette Thread Pool](https://starlette.dev/threadpool/)
+- [HTTPX Async Support](https://www.python-httpx.org/async/)
+- [sse-starlette (PyPI)](https://pypi.org/project/sse-starlette/)
+- [sse-starlette (GitHub)](https://github.com/sysid/sse-starlette)
+- [OpenAI Streaming Responses](https://developers.openai.com/api/docs/guides/streaming-responses)
+- [Vercel AI SDK 5 SSE](https://vercel.com/blog/ai-sdk-5)
+- [FastAPI Long Running Tasks — Leapcell](https://leapcell.io/blog/managing-background-tasks-and-long-running-operations-in-fastapi)
+- [FastAPI Polling Pattern — CodeArchPedia](https://openillumi.com/en/en-fastapi-long-task-progress-polling/)
+- [AbortController Complete Guide — LogRocket](https://blog.logrocket.com/complete-guide-abortcontroller/)
+- [Fixing FastAPI Throughput — DPDzero](https://dpdzero.com/blogs/fixing-fastapi-throughput-without-going-fully-async/)
+- [Concurrent HTTP Requests asyncio+httpx — LAAC](https://www.laac.dev/blog/concurrent-http-requests-python-asyncio/)
+- [asyncio.gather GitHub GraphQL H2O.ai](https://h2o.ai/blog/2022/using-graphql-httpx-and-asyncio-in-h2o-wave/)
+- [SSE with FastAPI — clay-atlas.com](https://clay-atlas.com/us/blog/2024/11/02/en-python-fastapi-server-sent-events-sse/)
+
+---
+# END OF R3 RESEARCH LOG

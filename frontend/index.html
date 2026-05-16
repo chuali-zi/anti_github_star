@@ -309,6 +309,26 @@
   /* Pill positioning (now in header row) */
   .pill { align-self: flex-start; }
 
+  /* ===== Loading UX: pulse + spin ===== */
+  @keyframes pulse-soft {
+    0%, 100% { opacity: 0.5; }
+    50%      { opacity: 1; }
+  }
+  .metric.loading .viz-num {
+    animation: pulse-soft 1.6s ease-in-out infinite;
+  }
+  .metric.loading .pill {
+    animation: pulse-soft 1.6s ease-in-out infinite;
+  }
+  .spin {
+    display: inline-block;
+    animation: rotate 1.5s linear infinite;
+  }
+  @keyframes rotate {
+    from { transform: rotate(0deg); }
+    to   { transform: rotate(360deg); }
+  }
+
   /* Tiny note */
   .footnote {
     font-family: 'Caveat', cursive;
@@ -416,6 +436,9 @@
       </button>
     </div>
     <div id="error-msg" style="display:none; margin-top: 12px; color: var(--rust); font-size: 14px; padding: 8px 12px; background: rgba(162, 78, 46, 0.08); border-radius: 8px;"></div>
+    <div id="info-msg" style="display:none; margin-top: 10px; color: var(--ink-soft); font-size: 13px; text-align: center;">
+      Analysis typically takes 2–60 seconds depending on repo size.
+    </div>
   </section>
 
   <!-- Metric 1 — Trust Score: ink flask filling with sloshing liquid -->
@@ -668,11 +691,43 @@
     });
   }
 
+  // ---------- Stage-message rotation during analysis ----------
+  const STAGE_MESSAGES = [
+    'Fetching stargazers from GitHub…',
+    'Scoring account anomalies…',
+    'Detecting time-series spikes…',
+    'Aggregating fake_rate…',
+    'Almost done…',
+  ];
+
+  let _stageTimer = null;
+
+  function startStageRotation() {
+    const btn = document.getElementById('analyze-btn');
+    let idx = 0;
+    btn.innerHTML = '<span class="spin">⏳</span> ' + STAGE_MESSAGES[0];
+    _stageTimer = setInterval(() => {
+      idx = (idx + 1) % STAGE_MESSAGES.length;
+      btn.innerHTML = '<span class="spin">⏳</span> ' + STAGE_MESSAGES[idx];
+    }, 8000);
+  }
+
+  function stopStageRotation() {
+    if (_stageTimer) { clearInterval(_stageTimer); _stageTimer = null; }
+    const btn = document.getElementById('analyze-btn');
+    btn.innerHTML = 'Analyze <span class="arrow">→</span>';
+  }
+
   // ---------- Loading / error state helpers ----------
   function setLoading(on) {
     const btn = document.getElementById('analyze-btn');
     btn.disabled = on;
-    btn.innerHTML = on ? 'Analyzing…' : 'Analyze <span class="arrow">→</span>';
+    document.querySelectorAll('.metric').forEach(el => {
+      el.classList.toggle('loading', on);
+    });
+    const info = document.getElementById('info-msg');
+    if (info) info.style.display = on ? 'block' : 'none';
+    if (on) startStageRotation(); else stopStageRotation();
   }
 
   function showError(msg) {
@@ -687,7 +742,11 @@
 
   function resetVisuals() {
     document.querySelectorAll('.viz-num').forEach(el => {
-      el.innerHTML = '0<span class="pct-sign">%</span>';
+      el.innerHTML = '—<span class="pct-sign"></span>';
+    });
+    document.querySelectorAll('.metric .pill').forEach(el => {
+      el.textContent = '—';
+      el.className = 'pill';
     });
     const liquid = document.querySelector('.viz-flask .liquid');
     if (liquid) { liquid.style.transition = 'none'; liquid.setAttribute('transform', 'translate(0, 110)'); }
@@ -759,12 +818,16 @@
     clearError();
     resetVisuals();
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 150_000); // 150s
     try {
       const resp = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ repo }),
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({ detail: 'unknown error' }));
         throw new Error(errData.detail || `HTTP ${resp.status}`);
@@ -772,7 +835,14 @@
       const data = await resp.json();
       applyResult(data);
     } catch (e) {
-      showError('分析失败：' + e.message);
+      clearTimeout(timeoutId);
+      if (e.name === 'AbortError') {
+        showError('分析超时（> 150 秒）。可能是大型项目（10w+ stars），请稍后重试或换个仓库。');
+      } else if (e.message === 'Failed to fetch') {
+        showError('网络错误：无法连接后端服务。请确认 server 是否运行。');
+      } else {
+        showError('分析失败：' + e.message);
+      }
     } finally {
       setLoading(false);
     }

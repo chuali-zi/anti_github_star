@@ -239,8 +239,8 @@ def run_test_b(
             starrers = github_stargazers.fetch_stratified(
                 repo_name,
                 n_early=100,
-                n_recent=50,
-                n_random=50,
+                n_recent=100,   # was 50, now 100 (compensate dropped random layer)
+                n_random=0,     # was 50, now 0 (default skip; cursor blowup risk)
                 use_cache=use_cache,
             )
             api_calls += 1

@@ -64,8 +64,8 @@ def analyze(
     starrer_limit: int = 200,
     sampling: str = "stratified",
     n_early: int = 100,
-    n_recent: int = 50,
-    n_random: int = 50,
+    n_recent: int = 100,  # was 50, now 100 (compensate dropped random layer)
+    n_random: int = 0,    # was 50, now 0 (default skip; cursor blowup risk)
 ) -> dict:
     """
     分析一个 GitHub 仓库的刷星情况。
@@ -75,14 +75,16 @@ def analyze(
     repo          : 'owner/name' 或 'https://github.com/owner/name'
     github_token  : GitHub PAT；None → 读取 GITHUB_TOKEN 环境变量
     starrer_limit : 抓取 stargazer 数量上限（默认 200）。
-                    当 sampling="stratified" 时，默认按 100+50+50=200 分层；
-                    若传入非默认值则按比例缩放 n_early/n_recent/n_random。
+                    当 sampling="stratified" 时，默认按 100+100+0=200 分层；
+                    若传入非默认值则按比例缩放 n_early/n_recent（n_random 仍为 0）。
     sampling      : "stratified"（默认）| "recent"
-                    - "stratified"：调用 fetch_stratified，兼顾早期/近期/随机样本
+                    - "stratified"：调用 fetch_stratified，兼顾早期/近期样本
                     - "recent"：调用旧 fetch（向后兼容）
     n_early       : 分层抽样中最早期 stargazers 数量（仅 sampling="stratified" 时生效）
     n_recent      : 分层抽样中最近期 stargazers 数量（仅 sampling="stratified" 时生效）
     n_random      : 分层抽样中随机 stargazers 数量（仅 sampling="stratified" 时生效）
+                    默认 0（废弃）；若设 > 0，_cursor_for_offset max_pages=50 保护，
+                    大项目 offset > 5000 时自动跳过，不抛错。
 
     Returns
     -------
@@ -111,14 +113,20 @@ def analyze(
         )
 
     # c. 抓取 stargazers
-    _DEFAULT_TOTAL = 200  # n_early + n_recent + n_random 默认合计
+    _DEFAULT_TOTAL = 200  # n_early + n_recent (+ n_random if enabled) 默认合计
     if sampling == "stratified":
-        # 当 starrer_limit 被用户调整时，按比例缩放各层数量
+        # 当 starrer_limit 被用户调整时，按比例缩放 early/recent；
+        # n_random 保持用户传入值不缩放（默认 0，不参与合计计算）
         if starrer_limit != _DEFAULT_TOTAL:
-            scale = starrer_limit / _DEFAULT_TOTAL
-            _n_early = round(n_early * scale)
-            _n_recent = round(n_recent * scale)
-            _n_random = round(n_random * scale)
+            # scale relative to non-random portion only
+            _base = n_early + n_recent  # excludes random (default 0)
+            if _base > 0:
+                scale = starrer_limit / _base
+                _n_early = round(n_early * scale)
+                _n_recent = round(n_recent * scale)
+            else:
+                _n_early, _n_recent = n_early, n_recent
+            _n_random = n_random  # keep as-is; 0 by default
         else:
             _n_early, _n_recent, _n_random = n_early, n_recent, n_random
         starrers = _fetch_stratified(

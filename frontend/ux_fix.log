@@ -1,0 +1,26 @@
+# Agent 工作日志：前端 UX 修复
+日期：2026-05-16
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- frontend/index.html
+
+## 改动清单
+1. fetch 加 AbortController + 150s timeout
+2. 错误分支：AbortError / network / 通用
+3. 阶段文案轮播（每 8s 切换 5 个阶段提示）
+4. CSS pulse-soft 动画给 .viz-num 和 .pill（loading 期间柔和闪烁）
+5. CSS spin 动画给 ⏳ 图标
+6. JS setLoading 切换 .metric.loading class
+7. 新增 #info-msg 静态等待提示元素
+8. resetVisuals 重置 "0%" → "—"，pill 同步重置
+
+## 不变
+- 设计风格（手绘 ink）
+- 三个 metric viz 主结构
+- 与后端 API 契约（POST /api/analyze）
+
+## 预期效果
+- 用户不再以为"卡死"：⏳ 旋转 + 阶段文案 + 卡片 pulse
+- 超时 150s 自动断开 + 友好提示
+- 网络错误区分提示

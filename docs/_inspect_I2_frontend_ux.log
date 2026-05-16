@@ -1,0 +1,188 @@
+UX Inspection Log — frontend/index.html
+Inspect ID: I2
+Date: 2026-05-16
+Reviewer: agent (nitpicker role)
+File: frontend/index.html (797 lines)
+Scope: Analyze 等待期间的用户体验 / "卡住"感觉溯源
+
+=======================================================================
+CRITICAL (🔴) — 直接导致"卡住"错觉
+=======================================================================
+
+[C1] 无 fetch timeout / AbortController
+行号: 763–767 (fetch call)
+代码片段:
+    const resp = await fetch('/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ repo }),
+    });
+问题:
+  fetch 没有绑定 AbortController + setTimeout。后端如果跑 5 分钟，
+  浏览器的 fetch 就挂 5 分钟，不会自动超时或报错。
+  用户看到的唯一信号是 button 文本 "Analyzing…"（见下 C2）。
+  如果网络中断或后端崩溃，fetch 可能永远不 reject，页面永久停滞。
+建议修复:
+  创建 AbortController，绑定 signal 到 fetch；使用 setTimeout（如 300s）
+  触发 abort，catch AbortError 后显示"分析超时，请稍后重试"。
+
+[C2] loading 反馈极弱 — 仅 button disabled + 文本变化
+行号: 672–676 (setLoading)
+代码片段:
+    btn.disabled = on;
+    btn.innerHTML = on ? 'Analyzing…' : 'Analyze <span class="arrow">→</span>';
+问题:
+  全页面唯一的 loading 信号是 button 右下角的文字从"Analyze →"
+  变成"Analyzing…"。三个 metric 卡片区域完全空白（显示 "0%"），
+  没有 spinner、没有骨架屏、没有任何动画 placeholder 表示"正在工作"。
+  用户视线不一定在 button 上，很容易错过这唯一的状态变化，
+  从而断定"什么都没发生"。
+建议修复:
+  在卡片区域加全局 loading overlay 或各卡片加 shimmer/pulse 动画；
+  button 加旋转 spinner icon；至少在页面顶部显示进度条（indeterminate）。
+
+[C3] 无时间预估 / 无阶段提示
+行号: 整个 fetch try-catch 块 (762–779)，无任何步骤反馈
+问题:
+  后端耗时 30s–数分钟，用户对等待时长毫无预期。
+  没有"正在抓取 stargarzers…""正在分析账号特征…"等阶段提示，
+  也没有大概耗时提示（"通常需要 1–3 分钟"）。
+  用户唯一能做的就是盯着几乎没变化的页面等待，容易中途刷新或关闭。
+建议修复:
+  在 setLoading(true) 后以 setInterval 轮换显示阶段文案（或配合后端
+  SSE/轮询进度接口）；或在 error-msg 区域下方添加静态提示语
+  "分析通常需要 1–3 分钟，请耐心等候"。
+
+=======================================================================
+MEDIUM (🟡) — 体验粗糙但可忍
+=======================================================================
+
+[M1] 无"取消分析"机制
+行号: 743–779 (click handler 全段)
+问题:
+  点击 Analyze 后 button 变 disabled，用户无法取消正在进行的请求。
+  若用户输入了错误 URL，或想换一个 repo，必须等请求完成或刷新页面。
+  刷新页面会丢失输入内容。
+建议修复:
+  实现 AbortController 后，在 loading 状态下将 button 改为"取消"按钮，
+  点击触发 abort()，恢复 input 并清空 loading 状态。
+
+[M2] 网络错误信息不区分类型
+行号: 774–775 (catch block)
+代码片段:
+    } catch (e) {
+      showError('分析失败：' + e.message);
+问题:
+  任何错误都显示 "分析失败：[原始 e.message]"。
+  - AbortError → "分析失败：The user aborted a request."（英文、技术性）
+  - NetworkError → "分析失败：Failed to fetch"（对用户无意义）
+  - 5xx JSON → "分析失败：Internal Server Error"（无指引）
+  没有针对超时、断网、服务端错误的差异化友好提示。
+建议修复:
+  在 catch 中按 e.name === 'AbortError' / TypeError（断网）/ HTTP状态码
+  分支显示不同中文提示，如"网络断开，请检查连接""服务器内部错误，
+  请稍后重试"等。
+
+[M3] resetVisuals() 将数字重置为 "0%" 而非 "—"
+行号: 688–697 (resetVisuals)
+代码片段:
+    document.querySelectorAll('.viz-num').forEach(el => {
+      el.innerHTML = '0<span class="pct-sign">%</span>';
+    });
+问题:
+  点击 Analyze 后，三个 metric 数字立刻跳到 "0%"，与初始占位符 "—"
+  不一致，且 "0%" 容易被误解为"结果已返回：信任度为 0%"。
+建议修复:
+  resetVisuals 中保持 "—" 或改为带动画的 loading placeholder，
+  等 applyResult 调用后再切换为真实数值。
+
+[M4] pill 标签在 loading 期间未更新为加载状态
+行号: 700–712 (applyResult)，resetVisuals 中未处理 pill
+问题:
+  resetVisuals() 重置了数字和 flask/stars，但没有重置三张卡片的
+  pill 标签（Trust Score 右上角那个"—" / "Clean" / "Suspicious"）。
+  如果用户第二次提交，旧的 pill 颜色会在新结果回来之前依然显示，
+  可能造成误读。
+建议修复:
+  在 resetVisuals() 中同步将所有 .pill 重置为 '—' 且移除颜色 class，
+  与初始化代码（第 790–793 行）保持一致。
+
+[M5] 错误提示元素 #error-msg 在成功路径下未清 pill 旧颜色
+行号: 418 (#error-msg 定义), 683–686 (clearError)
+问题:
+  clearError() 只隐藏 #error-msg，但若上一次分析失败后 pill 还是 "—"
+  无颜色，本次成功 applyResult 后正常；不算严重。
+  但 #error-msg 本身的 style="display:none" 写在 HTML 内联，
+  而 showError / clearError 通过 JS 控制，初始状态依赖内联 style，
+  如果 JS 未运行（网络慢）用户会短暂看到空白区域（height 塌陷正常）。
+  轻微，但内联 style 与 JS 控制混用不整洁。
+建议修复:
+  将 #error-msg 的初始 display:none 移入 CSS，JS 只负责切换
+  display:block / display:none。
+
+=======================================================================
+NICE-TO-HAVE (🟢)
+=======================================================================
+
+[N1] 页面初始无视觉引导（输入框焦点）
+行号: 411 (input#repo-url)
+问题:
+  页面加载后 input 不自动获得焦点，用户需要手动点击才能开始输入。
+  没有 placeholder 以外的提示说明"从这里开始"。
+建议修复:
+  页面 DOMContentLoaded 后 document.getElementById('repo-url').focus()；
+  或给 input-wrap 增加一个"点此开始分析"的辅助文案。
+
+[N2] 初始 metric 卡片三个 "—" 对首次用户缺乏说明
+行号: 428, 488, 543 (metric 卡片 pill 初始值)
+问题:
+  初始三张卡片显示 "—"（Trust Score / Real Stars / Fake Ratio），
+  对不熟悉的用户不清楚这些指标各代表什么范围、好坏方向。
+  metric-sub（第 426, 486, 541 行）有简短说明但字号极小（10.5px）。
+建议修复:
+  悬停时显示 tooltip 解释各指标含义，或在初始状态添加"输入 URL 后分析"
+  之类的引导文字覆盖在 viz 区域。
+
+[N3] Enter 键触发 btn.click() 而非直接调用 handler
+行号: 782–784
+代码片段:
+    if (e.key === 'Enter') btn.click();
+问题:
+  btn.click() 在 button disabled 状态下不会执行，行为正确。
+  但如果 button 处于 disabled 状态时用户按 Enter，没有任何反馈，
+  用户不知道"正在分析中，请等待"。
+建议修复:
+  Enter 时若 btn.disabled，显示短暂的"分析中，请稍候…"提示。
+
+[N4] 字体依赖外部 Google Fonts，网络差时影响 UI 渲染
+行号: 7–9 (preconnect + Google Fonts link)
+问题:
+  Caveat / Homemade Apple / Inter 均从 fonts.googleapis.com 加载。
+  网络受限时字体 FOUT（文字不可见或降级）会导致整体页面风格崩塌，
+  metric 数字（Caveat 54px）会 fallback 为 system-ui，比例失调。
+建议修复:
+  添加 font-display: swap 并在 CSS 里为 Caveat 配置合理的 fallback
+  字体栈（如 cursive），或将字体打包进项目静态资源。
+
+=======================================================================
+SUMMARY TABLE
+=======================================================================
+
+ID   | 严重度 | 问题概要                          | 行号
+-----|--------|-----------------------------------|--------
+C1   | 🔴     | 无 fetch timeout / AbortController | 763–767
+C2   | 🔴     | loading 反馈极弱（仅 button 文本） | 672–676
+C3   | 🔴     | 无时间预估 / 无阶段提示            | 762–779
+M1   | 🟡     | 无取消机制                        | 743–779
+M2   | 🟡     | 错误信息不区分类型                | 774–775
+M3   | 🟡     | resetVisuals 重置为 0% 易误读      | 688–692
+M4   | 🟡     | loading 期间 pill 标签未重置       | 688–697
+M5   | 🟡     | error-msg 内联 style 与 JS 混用    | 418, 683–686
+N1   | 🟢     | 初始无输入框 autofocus             | 411
+N2   | 🟢     | metric 初始 "—" 缺乏说明          | 428,488,543
+N3   | 🟢     | Enter 按 disabled btn 无反馈       | 782–784
+N4   | 🟢     | 外部字体依赖网络，FOUT 风险        | 7–9
+
+=======================================================================
+END OF INSPECTION
+=======================================================================

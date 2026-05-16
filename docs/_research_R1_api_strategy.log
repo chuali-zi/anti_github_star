@@ -1,0 +1,315 @@
+===========================================================
+antistar GitHub API 选择 + Stargazer 抽样算法工程取舍 深度研究
+研究日期: 2026-05-16
+研究员: Claude Sonnet 4.6 (via antistar 找茬 agent)
+===========================================================
+
+## 0. 问题背景
+
+antistar fetch_stratified 在大项目（100k+ star）上耗时 ~74 分钟（实测：
+tj/co ~12k star = 54s，expressjs ~65k star = 超时 300s+）。
+
+根本原因：src/antistar/scrapers/github.py:411-451 的 _cursor_for_offset()
+用 GraphQL cursor pagination 从 page 0 **线性翻到** rand_offset // 100 页。
+
+对 100k star repo，random offset ≈ 50000，需翻 500 页：
+  - 每页 ~0.8s（0.3s 网络 + 0.5s sleep_between_pages）
+  - 500 × 0.8s = 400s ≈ 7 分钟（仅 random 层）
+  - 加上 early+recent 层 = 实测接近 74 分钟（含抖动、限流重试）
+
+===========================================================
+
+## 1. GraphQL cursor 跳跃能力
+
+### 结论：不能官方直接跳跃，但存在可利用的 cursor:N 构造漏洞
+
+**官方立场（docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api）：**
+- cursor 被视为 opaque token
+- 只能通过 `after`/`before` + `pageInfo.endCursor` 顺序翻页
+- 文档不解释 cursor 的内部编码格式
+- 必须提供 `first` 或 `last` 参数（值 1-100）
+
+**实际 cursor 格式（可利用漏洞）：**
+GitHub GraphQL stargazers cursor 是 base64(cursor:N) 形式：
+  - 验证：base64.b64decode("Y3Vyc29yOjEwMDA=") → "cursor:1000"（来源：社区讨论）
+  - 验证（本地）：btoa("cursor:50000") = "Y3Vyc29yOjUwMDAw"，解码完全还原
+  - 格式：cursor 编号 = 星标记录的 0-indexed 顺序位置
+
+**可构造任意位置的 cursor：**
+  offset=50000 → base64("cursor:50000") = "Y3Vyc29yOjUwMDAw"
+  直接作为 `after` 参数传入 GraphQL，**跳过 500 页线性翻页**
+
+**风险警告（GitHub 社区 gist obahareth 明确标注）：**
+  - 这不是官方支持的行为
+  - GitHub 可能随时更改内部 cursor 格式（虽然多年未变）
+  - 正式文档明确说 cursor 为 opaque，不保证格式稳定
+
+**starredAt 时间过滤：不可行**
+GitHub GraphQL stargazers 没有 `since`/`before` 时间过滤参数。
+只能全量翻页后客户端按 starredAt 过滤（无法跳到特定时间段）。
+
+**来源：**
+- https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api
+- https://github.com/orgs/community/discussions/24566
+- https://gist.github.com/obahareth/d974afa16ac84182abc293b306e25928
+- https://graphql.org/learn/pagination/
+
+===========================================================
+
+## 2. REST API page=N 跳跃能力
+
+### 结论：API 层面支持任意 page=N，但服务器端仍是 O(N) offset 成本
+
+**接口规格（docs.github.com/en/rest/activity/starring）：**
+  GET /repos/{owner}/{repo}/stargazers?page=N&per_page=100
+  - page 参数：任意整数（文档明确说"The page number of the results to fetch"）
+  - per_page 最大 100
+  - 获取 starred_at：需 Accept: application/vnd.github.star+json（非 +json 则无此字段）
+  - 速率限制：5000 req/hour（authenticated），REST 每次请求 = 1 req（不像 GraphQL points）
+
+**深页性能（offset-based 代价）：**
+  REST API 底层是 OFFSET 分页：page=N 等价于 SQL OFFSET (N-1)*100
+  数据库必须扫描并丢弃前 (N-1)*100 行才能返回目标页
+  - GitLab 工程文档明确记录："offset pagination scales linearly—higher page number, slower query, can timeout"
+  - 基准参考（SQL benchmark）：OFFSET 1,000,000 = 620ms vs cursor = 0.2ms（约 3100x 差距）
+  - 100k star repo 取 page=500：服务端需跳过 49,900 条记录，响应时间较 page=1 明显更长
+
+**REST 1000-page 硬限制问题（搜索 API 为主）：**
+  搜索端点有 1000 结果硬限，但 stargazers 列表端点的官方文档未明确该限制。
+  daily-stars-explorer 文章提及 REST 最多 400 页 × 100 = 40,000 条（实验性观察，非官方文档）。
+
+**REST 抓 200 starrer in 100k repo（2 个随机页）：**
+  - 理论：2 次 HTTP 请求（但每次服务端 O(N) 成本，响应可能 1-5s 每次）
+  - 实际估算：~2-10 秒（vs 当前 GraphQL 线性翻页 400s+）
+  - 速率消耗：2 req（vs GraphQL ~502 points）
+
+**starred_at 字段：**
+  需要 Accept: application/vnd.github.star+json 才能获取 starred_at。
+  使用 Accept: application/vnd.github+json 不返回该字段（社区讨论 #153228 确认）。
+
+**来源：**
+- https://docs.github.com/en/rest/activity/starring
+- https://github.com/orgs/community/discussions/153228
+- https://docs.gitlab.com/development/database/offset_pagination_optimization/
+- https://ahmed-n-abdeltwab.github.io/blog/2025/05/01/sql-pagination-offset.html
+
+===========================================================
+
+## 3. 业界工具策略对比
+
+### 3.1 star-history.com（商业工具）
+策略：**REST 均匀页采样 + 时间插值**
+- 检测 totalCount → 均匀选取 N 个页码（Link header 解析总页数）
+- 仅抓选中的页，从每页第一条提取 starred_at 时间戳
+- 用线性插值填充未抓取区间的增长曲线
+- 40,000 star 上限（REST 400页 × 100），超过用 GraphQL
+- 100k star repo：~5 分钟（GraphQL 双向，first-half ASC + second-half DESC）
+- 局限：只关心时间序列，不关心用户身份（纯时间戳）
+- 来源：https://medium.com/@emafuma/how-to-get-full-history-of-github-stars-f03cc93183a7
+
+### 3.2 caarlos0/starcharts（开源，Go）
+策略：**REST 智能均匀页采样**
+- 自动检测总页数（Link header）
+- 超过 maxSamplePages（默认 15）触发 smart sampling 模式
+- 均匀分布选 sample points 跨全量页
+- 从每个 sampled page 提取第一条 starred_at 和对应 star 序号
+- 最终数据点：当前时间 + 总 star 数（保证曲线延伸到现在）
+- 本质：时间序列重建，非用户行为分析
+- 来源：https://github.com/caarlos0/starcharts
+
+### 3.3 Ullaakut/astronomer（开源，Go）
+策略：**GraphQL 顺序全量抓 + 取前 N 名贡献者分析**
+- 使用 gql.FetchStargazers(ctx) 顺序 cursor 翻页
+- 配置 `Stars`（默认 1000）限制最大扫描数，fast mode 下扫满即停
+- 无 random 抽样：取最早的 N 个 stargazer，分析其 GitHub 贡献度
+- 设计假设：信任最早期的 stargazer（early adopters），不关心中间段
+- 不适用于 antistar 的三层分层策略
+- 来源：https://github.com/Ullaakut/astronomer/blob/master/main.go（WebFetch + gh CLI）
+
+### 3.4 dagster-io/fake-star-detector（开源，Python）
+策略：**全量顺序翻页（不抽样）**
+- 顺序 GET /repos/{owner}/{repo}/stargazers，逐页拉取所有用户
+- 逐条 GET /users/{login} 拉取用户详情（串行，极慢）
+- 设计目标：小型仓库分析，未针对 100k+ star 优化
+- 来源：https://github.com/dagster-io/fake-star-detector
+
+### 3.5 daily-stars-explorer（Emanuele Fumagalli）
+策略：**GraphQL 双向 cursor + 全量遍历**
+- 同时从头（ASC）和尾（DESC）发起 GraphQL 请求
+- 减少约 50% 的单向遍历时间，但不能真正并行（cursor 依赖前页）
+- 100k star：约 5 分钟
+- 明确承认 GraphQL cursor 无法并行化
+- 来源：https://medium.com/@emafuma/how-to-get-full-history-of-github-stars-f03cc93183a7
+
+===========================================================
+
+## 4. 替代抽样可行性矩阵
+
+| 策略 | 原理 | GitHub API 支持 | 实现复杂度 | 抽样代表性 | 关键限制 |
+|------|------|-----------------|-----------|-----------|---------|
+| **cursor:N 构造跳跃**（GraphQL hack） | btoa("cursor:N") 直接跳到中间位置 | 非官方，多年有效 | 低（1行改动） | 中（同 offset） | cursor 格式可能变；仍是单一固定 offset |
+| **REST page=N 直接跳跃** | GET ?page=N&per_page=100，任意页 | 官方支持 | 低 | 中 | 服务端 O(N) 成本；深页有响应延迟 |
+| **time-bucketing** | 按月/季度分桶，每桶取 K 个 | 不支持（无时间过滤参数） | 高（需先全量扫描） | 高 | GitHub API 无 starredAt 区间过滤；需先知道时间边界 |
+| **hash sampling（早期 ASC 段）** | 抓 ASC 前 M 条，按 login hash 取子集 | 完全支持 | 低 | 低（只覆盖早期用户） | 不代表中间/晚期行为；黑产集中在特定时间段时失效 |
+| **reservoir sampling（流式全量）** | O(n) 遍历，每条以 k/i 概率保留 | 完全支持 | 中 | 极高（统计上均匀） | 必须遍历全量（100k条 ≈ 1000次请求 = 83分钟当前实现） |
+| **二段式（early ASC + recent DESC）** | 完全舍弃 random 层 | 完全支持（当前已有） | 零（已实现） | 中（缺中间段） | 漏掉中间段星标爆发事件（部分黑产信号） |
+| **多 offset 均匀采样**（类 starcharts） | 均匀选 K 个 page，每页取 first=N/K | REST 官方支持 | 低 | 高（覆盖全时间线） | REST 深页服务端成本；需解析总页数 |
+
+===========================================================
+
+## 5. 推荐方案
+
+### 5.1 方案对比表
+
+| 方案 | 抓 200 starrer in 100k repo 耗时 | 实施复杂度 | 抽样代表性 | 稳定性 |
+|------|--------------------------------|-----------|-----------|-------|
+| A. cursor:N GraphQL hack | ~3s（1 GraphQL 跳转 + 1 页抓取） | 极低（改1行） | 中（同当前） | 中（非官方格式） |
+| B. REST page=N 直接跳跃 | ~2-10s（2 REST 请求） | 低（新 fetch 函数） | 中（同当前） | 高（官方支持） |
+| C. REST 均匀多页采样 | ~10-30s（5-10 REST 请求） | 中（改抽样逻辑） | 高（覆盖全段） | 高（官方支持） |
+| D. 二段式（放弃 random 层） | ~2s（当前 early+recent） | 零（仅删 n_random） | 中低（缺中间） | 极高 |
+| E. 当前（GraphQL 线性翻页） | 400s-74min | 已实现 | 中 | 中 |
+
+### 5.2 推荐：方案 B（短期）+ 方案 C（中期）
+
+**短期推荐（方案 B：REST page=N）：**
+- 用 REST API 直接 GET /stargazers?page=N&per_page=100 替代 _cursor_for_offset
+- 可从 totalCount 计算 rand_offset → REST page = rand_offset // 100 + 1
+- 官方支持，starred_at 通过 Accept: application/vnd.github.star+json 获取
+- 100k star repo：~2-10s（vs 当前 400s+），加速约 40-200x
+- 仍有服务端深页 O(N) 代价，但远小于 GraphQL 线性翻 500 页
+
+**中期推荐（方案 C：REST 均匀多页采样）：**
+- 仿 star-history / starcharts 策略，将三层抽样改为全时间线均匀分布
+- 代表性更强：覆盖早期、中期、晚期全段，无"仅抓一个中间 offset"偏差
+
+**备选快修（方案 A：cursor:N hack）：**
+- 改动最小：仅修改 _cursor_for_offset，将线性翻页改为直接构造 cursor
+- 风险：cursor 格式非官方，2024/2025 年社区仍报告有效，但可能随时失效
+
+### 5.3 推荐方案伪代码（方案 B：REST 均匀多页采样）
+
+```python
+# 新函数：fetch_random_stargazers_rest
+# 不实施，仅作研究性伪代码
+
+def fetch_random_stargazers_rest(
+    token: str,
+    owner: str,
+    name: str,
+    total_count: int,
+    n_random: int,
+    n_pages: int = 5,  # 均匀取 5 个分散页
+    seed: int = 0,
+) -> list[dict]:
+    """
+    REST 均匀多页采样：将 [n_early, total_count - n_recent] 区间
+    均匀分成 n_pages 段，每段各取 1 页 (per_page = n_random // n_pages)
+    合并后 dedup。
+
+    每页直接 GET ?page=N&per_page=K，无线性翻页。
+    """
+    rng = random.Random(seed)
+    max_page = total_count // 100  # REST per_page=100
+
+    # 均匀分散 n_pages 个采样点（跳过最早 n_early/100 页和最末页）
+    skip_early_pages = n_early // 100
+    skip_recent_pages = n_recent // 100
+    usable_pages = range(skip_early_pages, max_page - skip_recent_pages)
+
+    # 均匀选 n_pages 个不重复页码
+    sampled_pages = sorted(rng.sample(usable_pages, min(n_pages, len(usable_pages))))
+
+    results = []
+    for page_num in sampled_pages:
+        resp = requests.get(
+            f"https://api.github.com/repos/{owner}/{name}/stargazers",
+            params={"page": page_num, "per_page": 100 // n_pages},
+            headers={
+                "Authorization": f"token {token}",
+                "Accept": "application/vnd.github.star+json",  # 获取 starred_at
+            }
+        )
+        for user in resp.json():
+            results.append({
+                "actor_login": user["user"]["login"],
+                "starred_at": user["starred_at"],
+                # ... 其他字段
+            })
+
+    return results
+
+# 调用：替换 fetch_stratified 中的 _cursor_for_offset + _fetch_with_order (random 段)
+```
+
+**cursor:N hack 最小改动伪代码（方案 A，仅供参考）：**
+
+```python
+# 修改 _cursor_for_offset 内部逻辑（约 5 行）
+import base64
+
+def _cursor_for_offset_fast(offset: int) -> str:
+    """
+    直接构造 GitHub GraphQL cursor，跳过线性翻页。
+    WARNING: 依赖 GitHub 内部 cursor 格式（cursor:N），非官方保证。
+    当前多年稳定，但可能随时失效。
+    """
+    cursor_str = f"cursor:{offset}"
+    return base64.b64encode(cursor_str.encode()).decode()
+
+# 调用示例：
+# offset_cursor = _cursor_for_offset_fast(rand_offset)
+# 替换原有 _cursor_for_offset() 的 500 次 HTTP 请求
+```
+
+===========================================================
+
+## 6. 关键引用链接清单
+
+### GitHub 官方文档
+- GraphQL 资源限制（5000 points/hour）：https://docs.github.com/en/graphql/overview/resource-limitations
+- GraphQL 翻页指南（cursor opaque，顺序翻页）：https://docs.github.com/en/graphql/guides/using-pagination-in-the-graphql-api
+- REST Starring API（page=N，starred_at header）：https://docs.github.com/en/rest/activity/starring
+- REST 翻页指南：https://developer.github.com/v3/guides/traversing-with-pagination/
+
+### cursor:N 构造技术
+- obahareth gist（cursor:N base64 跳页完整示例）：https://gist.github.com/obahareth/d974afa16ac84182abc293b306e25928
+- GitHub 社区 cursor 限制讨论：https://github.com/orgs/community/discussions/24566
+- 获取自定义 cursor starredAt 时间（isaacs/github issue）：https://github.com/isaacs/github/issues/1958
+
+### 业界工具
+- daily-stars-explorer 技术文章（双向 GraphQL，5min/100k）：https://medium.com/@emafuma/how-to-get-full-history-of-github-stars-f03cc93183a7
+- starcharts（均匀页采样 + Link header）：https://github.com/caarlos0/starcharts
+- Astronomer（顺序 GraphQL + 1000 上限）：https://github.com/Ullaakut/astronomer
+- fake-star-detector（全量串行，不适用大仓库）：https://github.com/dagster-io/fake-star-detector
+
+### offset 分页性能证据
+- GitLab offset 分页优化文档（线性降速，可能超时）：https://docs.gitlab.com/development/database/offset_pagination_optimization/
+- SQL OFFSET 性能分析（620ms vs 0.2ms cursor）：https://ahmed-n-abdeltwab.github.io/blog/2025/05/01/sql-pagination-offset.html
+- GitHub 社区 starred_at header 讨论：https://github.com/orgs/community/discussions/153228
+
+### GraphQL 分页综述
+- GraphQL 官方 pagination 文档：https://graphql.org/learn/pagination/
+- cursor vs offset 对比：https://agilitycms.com/blog/graphql-pagination-cursor-vs-offset-explained
+
+===========================================================
+
+## 7. 工程结论摘要（200字）
+
+antistar 的根本瓶颈是：GraphQL cursor 需要线性翻页，random 层的
+_cursor_for_offset 对 100k star repo 需翻 500 页（约 400s）。
+
+两个等效解法，难度递增：
+
+1. **cursor:N hack（最快落地）**：btoa("cursor:N") 直接跳到 random offset，
+   1行改动，100k repo 从 400s 降至 ~3s。风险：非官方格式。
+   验证：base64.b64decode("Y3Vyc29yOjEwMDA=") = "cursor:1000"（社区+本地均确认）
+
+2. **REST page=N（推荐稳定方案）**：官方支持任意 page，starred_at 通过
+   Accept: application/vnd.github.star+json 获取，~2-10s。
+   服务端 O(N) 深页代价存在，但 2 次请求远优于 500 次 GraphQL。
+
+time-bucketing 需要先知道时间边界（GitHub 无 starredAt 过滤参数），
+实现成本高且意义不大。reservoir sampling 需全量遍历（更慢）。
+二段式（删除 random 层）最快但损失中间段抽样代表性，适合 fallback。
+
+===========================================================

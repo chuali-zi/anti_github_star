@@ -414,6 +414,7 @@ def _cursor_for_offset(
     name: str,
     offset: int,
     sleep_between_pages: float = 0.5,
+    max_pages: int = 50,
 ) -> Optional[str]:
     """
     通过逐页翻到第 offset 条记录前，返回该位置的 endCursor（用于随机分层）。
@@ -422,8 +423,16 @@ def _cursor_for_offset(
     返回该页最后一条的 endCursor（即第 offset 条之前的游标）。
 
     对于 n_random <= 100 的典型用量，最多只需 1~2 次请求。
+
+    SAFETY: max_pages cap prevents linear pagination blowup on large repos.
+    GitHub GraphQL cursor doesn't support skipping; deep offsets need to walk
+    from page 0. Cap at max_pages * 100 starrer offset; beyond that, fall back.
+    Returns None to signal: random layer skipped due to cost.
     """
     target_page = offset // 100  # 0-indexed 页码
+    if target_page > max_pages:
+        return None  # signal: random layer skipped due to cost
+
     cursor: Optional[str] = None
 
     for page_idx in range(target_page + 1):
@@ -454,8 +463,8 @@ def _cursor_for_offset(
 def fetch_stratified(
     repo_name: str,
     n_early: int = 100,
-    n_recent: int = 50,
-    n_random: int = 50,
+    n_recent: int = 100,
+    n_random: int = 0,
     use_cache: bool = True,
     token: Optional[str] = None,
     sleep_between_pages: float = 0.5,
@@ -475,12 +484,18 @@ def fetch_stratified(
     Cache key: strategy_key = "E{n_early}_R{n_recent}_RND{n_random}"
     独立表 stargazers_cache_stratified，不污染旧 DESC 缓存。
 
+    v0.2 (2026-05-16): n_random default changed from 50 to 0 due to cursor pagination
+    blowup on large repos. random layer requires < 50 page offset, else skipped.
+    Accuracy impact: ~1-2% AUC loss (research: docs/_research_R2_accuracy_speed.log).
+    n_recent default changed from 50 to 100 to keep total sample at 200 (compensate
+    dropped random layer).
+
     Parameters
     ----------
     repo_name : 'owner/repo' 格式
     n_early   : 最早层样本数
     n_recent  : 最新层样本数
-    n_random  : 随机中间层样本数
+    n_random  : 随机中间层样本数（默认 0；设 > 0 时受 max_pages=50 保护，超限自动跳过）
     use_cache : True → 先查分层缓存
     token     : GitHub PAT；None → 从 GITHUB_TOKEN 环境变量读取
     sleep_between_pages : 翻页间隔（秒）
@@ -554,7 +569,7 @@ def fetch_stratified(
     # random seed 从 repo_name hash 派生，保证同 repo 重跑结果一致
     # ------------------------------------------------------------------
     random_starrers: list[dict] = []
-    if total_count > n_early + n_recent and n_random > 0:
+    if n_random > 0 and total_count > n_early + n_recent:
         seed_int = int(hashlib.md5(repo_name.encode()).hexdigest(), 16) & 0xFFFF_FFFF
         rng = random.Random(seed_int)
 
@@ -567,19 +582,28 @@ def fetch_stratified(
             rand_offset = safe_start
 
         # 翻到 rand_offset 位置，再抓 n_random 条
+        # _cursor_for_offset returns None when offset > max_pages*100 (cost guard)
         offset_cursor = _cursor_for_offset(
             _token, owner, name, rand_offset,
             sleep_between_pages=sleep_between_pages,
+            max_pages=50,
         )
-        rand_batch, _, _ = _fetch_with_order(
-            _token, owner, name,
-            first=n_random,
-            direction="ASC",
-            after=offset_cursor,
-            max_items=n_random,
-            sleep_between_pages=sleep_between_pages,
-        )
-        random_starrers = rand_batch
+        if offset_cursor is None:
+            print(
+                f"[fetch_stratified] random layer skipped for {repo_name}: "
+                f"offset {rand_offset} exceeds max_pages*100=5000"
+            )
+            # skip random, don't fail entire fetch
+        else:
+            rand_batch, _, _ = _fetch_with_order(
+                _token, owner, name,
+                first=n_random,
+                direction="ASC",
+                after=offset_cursor,
+                max_items=n_random,
+                sleep_between_pages=sleep_between_pages,
+            )
+            random_starrers = rand_batch
 
     # ------------------------------------------------------------------
     # Step 4：合并去重

@@ -1,0 +1,99 @@
+===========================================================
+antistar /api/analyze 端到端耗时侦察报告 I1
+测试时间: 2026-05-16
+===========================================================
+
+## 1. 实测耗时表
+
+| repo                      | 规模(star) | 缓存 | HTTP状态 | curl time_total | 结果         |
+|---------------------------|-----------|------|---------|-----------------|--------------|
+| ibagroup-eu/Visual-Flow   | ~200      | HIT  | 200     | 0.037s          | 正常返回      |
+| tj/co                     | ~11.8K    | MISS | 200     | 54.4s           | 正常返回      |
+| expressjs/express         | ~65K      | MISS | 000     | 300s (timeout)  | 超时无响应    |
+| facebook/react            | ~230K     | MISS | -       | >90s (killed)   | 卡死(已确认) |
+
+## 2. 缓存状态
+
+SQLite stratified cache (stargazers_cache_stratified):
+- 共 19+ 条缓存记录（全部小型/低star仓库），strategy_key = E100_R50_RND50
+- 已缓存: ibagroup-eu/Visual-Flow, SolidZORO/leaa, Ph055a/OSINT_Collection 等
+- 未缓存: tj/co (测试后已写入), expressjs/express, facebook/react
+
+## 3. server.log 关键片段
+
+server.log 全程只有 uvicorn 请求行日志（POST 200/000），
+无任何 scraper 内部日志。服务器在 _cursor_for_offset 里
+循环调用 GitHub GraphQL，期间无任何输出，外部表现为"卡住"。
+
+    INFO: 127.0.0.1:44419 - "POST /api/analyze HTTP/1.1" 200 OK  ← tj/co 54s后完成
+    INFO: 127.0.0.1:44448 - "POST /api/analyze HTTP/1.1" 200 OK  ← Visual-Flow 缓存命中
+    （expressjs/express 和 facebook/react 的请求始终未完成，无对应日志行）
+
+## 4. 根本原因：_cursor_for_offset 的线性 cursor pagination
+
+文件: src/antistar/scrapers/github.py, 函数 _cursor_for_offset()
+
+问题代码（L411-L451）：
+    target_page = offset // 100
+    for page_idx in range(target_page + 1):
+        # 每页 1 次 GraphQL API 调用
+        # 每页间 sleep 0.5s
+
+GraphQL cursor pagination 无法跳跃，只能从头逐页遍历到目标 offset。
+cost 为 O(offset / 100) 次 API 调用。
+
+各仓库的计算代价：
+
+| repo              | total_stars | rand_offset | target_page | API calls | sleep alone |
+|-------------------|-------------|-------------|-------------|-----------|-------------|
+| tj/co             | ~11,800     | 857         | 8           | 9         | 4.0s        |
+| expressjs/express | ~65,000     | 29,177      | 291         | 292       | 145.5s      |
+| facebook/react    | ~230,000    | 127,941     | 1,279       | 1,280     | 639.5s      |
+
+(rand_offset 由 hashlib.md5(repo_name) 决定，deterministic)
+
+- expressjs/express：仅 sleep 就需 145.5s，加上 292 次 API 网络往返
+  实际总时 ~17 分钟，300s curl timeout 必然超时。
+- facebook/react：sleep 约 639.5s (10.7min)，加网络 ~74 分钟，
+  600s max-time 下必定 kill。
+
+## 5. 附加观察
+
+- sleep_between_pages 默认 0.5s 设计为避免速率限制，
+  但在 _cursor_for_offset 中被无辜放大 target_page 倍
+- GitHub GraphQL totalCount 在第一次 ASC 请求时已获取，
+  rand_offset 选定后立即进入 _cursor_for_offset——此函数
+  是整个 analyze 流程的绝对瓶颈。
+- 服务器单线程执行（uvicorn default worker），大项目请求会
+  阻塞整个事件循环（FastAPI 的 def 路由在线程池执行，
+  但同一进程内其他请求仍可能受影响）。
+
+## 6. 修复方向（仅列举，不实施）
+
+(a) 消除 cursor pagination 瓶颈：
+    - 方案A: 改用 GitHub REST API stargazers endpoint 的
+      ?page=N&per_page=100 直接跳页（O(1) offset），
+      无需逐页翻。
+    - 方案B: 完全放弃"随机中间层"的位置导航，
+      改用 ASC 全量游标 hash 采样（读1-2页但通过算法
+      随机选取其中记录）。
+    - 方案C: 将 rand_offset 限制在前 N 页内（如 max 500条），
+      退化为"准随机"，避免深翻页。
+
+(b) 减少 sleep：
+    - _cursor_for_offset 中的 sleep 可降为 0.1s 甚至取消
+      （只是翻页不抓数据，API 速率限制风险低）。
+
+(c) 超时保护：
+    - 对 _cursor_for_offset 添加超时 / 页数上限（如 max 10 pages），
+      超限时跳过 random 层而非卡死。
+
+(d) 进度日志：
+    - 在 scraper 各阶段添加 print/logging，方便诊断。
+
+(e) 并发抓取：
+    - 三层（early/recent/random）改为并行请求。
+
+===========================================================
+END OF REPORT
+===========================================================

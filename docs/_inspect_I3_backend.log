@@ -1,0 +1,310 @@
+_inspect_I3_backend.log
+======================
+Inspection date: 2026-05-16
+Inspector: Agent I3 (code-analysis, read-only)
+Subject: "Analyze 卡住" 根本原因侦察
+
+===========================================================================
+A. fetch_stratified random 分层 —— 头号嫌疑
+===========================================================================
+
+文件: src/antistar/scrapers/github.py
+
+关键函数: _cursor_for_offset (L411–451)
+  实现: target_page = offset // 100; for page_idx in range(target_page + 1): 逐页翻页
+  每页 100 条，全部 blocking requests.post(timeout=30)
+
+fetch_stratified Step 3 (L556–582):
+  rand_offset = rng.randint(safe_start, safe_end)
+    其中 safe_end = max(safe_start, total_count - n_recent - n_random)
+  对 totalCount=200000 的仓库:
+    safe_start = 100 (n_early)
+    safe_end   = 200000 - 50 - 50 = 199900
+    rand_offset ∈ [100, 199900]  ← 期望值约 100000
+
+_cursor_for_offset 对 rand_offset=100000:
+  target_page = 100000 // 100 = 1000
+  循环 1001 次 (range(1001))，每次发一个 GraphQL 请求
+  每页间 sleep_between_pages = 0.5s (L448)
+
+耗时估算 (无缓存，1001 页):
+  每次 GQL 请求耗时 ~0.3s (网络 RTT 到 GitHub API)
+  加 sleep 0.5s/次（最后一页不 sleep，实际 1000 次 sleep）
+  → 1001 * 0.3 + 1000 * 0.5 ≈ 300s + 500s = 800s ≈ 13 分钟
+
+  最坏情况 (rand_offset ≈ safe_end ≈ 199900):
+  target_page = 1999, 循环 2000 次
+  → 2000 * 0.3 + 1999 * 0.5 ≈ 600 + 1000 = 1600s ≈ 27 分钟
+
+  实际测试仓库（如 Lozy/danted，mysociety/alaveteli 等）已缓存。
+  未缓存的大项目（totalCount >> 10000）会触发此路径。
+
+睡眠参数: sleep_between_pages 默认 0.5s (L461, L448)
+  api.py L124 调用 fetch_stratified 时未传 sleep_between_pages，使用默认值。
+
+结论: 这是"卡住"的根本原因。
+  随机 offset 可跌入数十万条记录的中间，导致需要翻译 1000~2000 页，
+  每页 0.5s sleep + 0.3s 网络 = 13~27 分钟完全无响应。
+
+===========================================================================
+B. uvicorn / FastAPI 并发模型
+===========================================================================
+
+文件: src/antistar/server.py L58–87
+
+端点定义: `def api_analyze(req: AnalyzeRequest)` (L59) — 同步 def，非 async
+FastAPI 行为: 同步 endpoint 在 threadpool 中执行（anyio 默认 40 线程）
+  → event loop 不会被阻塞，但 threadpool 槽被占用
+
+start.py L54: uvicorn.run(...) 无 workers= 参数
+  → 单进程，单 uvicorn worker
+  → 实际并发受 threadpool 上限（40）约束
+
+blocking I/O: github.py _gql_request 使用 requests.post (L226–234)
+  → 同步阻塞，每个并发 analyze 请求占用一个 threadpool 线程
+
+影响分析:
+  1. 一个长 analyze 不会阻塞 event loop，其他 HTTP 请求可以处理
+  2. 多个并发 analyze 各自占用一个 threadpool 线程，互不阻塞
+  3. 但每个 analyze 请求本身对浏览器端表现为长时间无响应（无 streaming）
+  4. 40 并发 analyze 会耗尽 threadpool；第 41 个请求进入等待队列
+  单用户使用场景下并发模型基本合理，但无进度反馈是用户体验问题根源
+
+===========================================================================
+C. GitHub API timeout / 重试
+===========================================================================
+
+文件: src/antistar/scrapers/github.py L224–239
+
+_gql_request:
+  timeout=30 (L234) — 每次请求最多等 30 秒
+  resp.raise_for_status() (L235) — HTTP 4xx/5xx 直接抛 HTTPError
+  无重试机制: raise_for_status 后无 retry loop
+  无 secondary rate limit 处理: 无对 403/429 的特殊检测或 Retry-After 解析
+
+后果:
+  1. 单次请求卡死 → 30s 后抛 ReadTimeout/ConnectTimeout 异常
+  2. GitHub 429 (rate limit) → raise_for_status() 抛 HTTPError，
+     被 server.py L72 的 except Exception → HTTP 500 detail 捕获
+  3. GitHub 403 abuse detection → 同上，直接抛错，无退让重试
+  4. 1001 页翻页中任意一页 429，整个 analyze 立即失败
+  5. 对于一级 PAT (5000 req/h)：1001 页 = 1001 次请求，
+     若同时跑多个大项目，rate limit 耗尽后所有后续请求 403/429
+
+===========================================================================
+D. SQLite 缓存并发安全
+===========================================================================
+
+文件: src/antistar/scrapers/github.py
+
+_get_connection (L125) / _get_connection_stratified (L170):
+  每次调用均 sqlite3.connect(CACHE_PATH) — 新连接，用完即 close()
+  无连接池，无长连接
+
+journal_mode: 实测为 'delete' (默认)，非 WAL mode
+  → 写时持有排他锁，并发写互斥
+  → 多线程并发 analyze 同一 repo 时，缓存写入串行，但不会 corrupt data
+  → 读-写并发（两个线程同时读/写不同 repo）：delete 模式下读请求被写锁阻塞
+
+实际风险:
+  - 无数据损坏风险（sqlite 保证原子性）
+  - 并发多用户同时触发 analyze → 各自新连接，写时短暂阻塞对方
+  - 无 WAL mode，高并发写时存在锁竞争，但在 40 线程 threadpool 下问题不大
+  - 缓存表无过期字段 → 缓存永不失效（旧数据可能过时）
+
+===========================================================================
+E. Layer 2 / PELT 性能
+===========================================================================
+
+文件: src/antistar/scoring/layer2.py
+
+analyze_repo (L208–339):
+  Layer 1 批量评分 (L253): score_accounts_batch → 纯数学，无 I/O，O(n) ~200个 < 1ms
+  PELT _pelt_detect (L89–201):
+    按天聚合 Counter: O(n)
+    np.median, np.abs: O(n)
+    突变窗口合并: O(n)
+    整体: O(n)，n=200 约 < 1ms
+
+  Layer 1 explain_account (L307): 每个 Top-5 账号调用一次，纯数学
+
+结论: Layer 2 对 200 个 starrer 处理 < 5ms，完全不是瓶颈。
+
+===========================================================================
+F. 错误吞掉
+===========================================================================
+
+文件: src/antistar/server.py L63–72
+
+try/except 覆盖情况:
+  except RuntimeError → HTTP 500 + detail (L65–67)  ← token 缺失
+  except ValueError   → HTTP 400 + detail (L68–70)  ← repo 格式
+  except Exception    → HTTP 500 + detail=f"analyze failed: {e}" (L71–72)
+
+分析:
+  - 所有异常都被捕获并转换为 HTTP 5xx/4xx，前端可收到错误响应
+  - 不存在"吞掉异常导致前端永久等待"的问题
+  - 但 analyze 正常运行时（无异常）前端会等待 13~27 分钟无任何响应，
+    直到成功返回或超时。没有 streaming/polling 机制。
+  - 浏览器默认 HTTP 超时通常 > 2 分钟，故大项目会在浏览器侧超时关闭连接，
+    但 server 端线程仍在继续跑（threadpool 槽继续占用，资源泄露）
+
+api.py: 无额外 try/except，异常直接向上传播到 server.py
+
+===========================================================================
+G. 实际缓存状态
+===========================================================================
+
+cache.sqlite 路径: eval/cache.sqlite
+表: stargazers_cache, stargazers_cache_stratified
+stratified 缓存行数: 19 条
+
+最近 10 条记录 (repo_name, strategy_key, data_length_bytes):
+  princeedey/BRAIN-TUMOR-DETECTION-AND-SEGMENTATION-USING-MRI-IMAGES E100_R50_RND50 30166
+  project-dune/dune                       E100_R50_RND50  76219
+  Aptoide/appcoins-wallet-android         E100_R50_RND50  34500
+  Lozy/danted                             E100_R50_RND50  95470
+  mysociety/alaveteli                     E100_R50_RND50 103756
+  joker-eihei/nisou_repository_vomic      E100_R50_RND50  36251
+  naturalprogrammer/spring-lemon          E100_R50_RND50  98258
+  marcellov7/tex                          E100_R50_RND50  66817
+  wonderfulsuccess/chinese_abstractive_corpus E100_R50_RND50 72995
+  Furtif/POGOProtos                       E100_R50_RND50  77087
+
+观察:
+  - 所有已缓存记录 strategy_key 均为 E100_R50_RND50（默认分层参数）
+  - data 长度 30K~104K bytes，对应 ~100~200 条 starrer JSON
+  - 缓存命中时 fetch_stratified 立即返回，不触发 API 调用
+  - 未缓存的新 repo 将完整走 GQL 抓取流程，包括 random 分层翻页
+
+===========================================================================
+根本原因排名（按严重度）
+===========================================================================
+
+1. [CRITICAL] _cursor_for_offset 线性翻页复杂度 O(totalCount/100)
+   文件: github.py L411–451, fetch_stratified L570
+   大项目 (totalCount≈200000) → 1000~2000 次 GQL 请求 + 0.5s/页 sleep
+   触发条件: 未缓存的 repo，totalCount > n_early+n_recent+n_random (200)
+   即任何 star > 200 的 repo 首次分析都可能触发，耗时 13~27 分钟
+
+2. [HIGH] 无进度反馈 / 无前端超时处理
+   文件: server.py L58–87 (同步 def，无 streaming)
+   前端 Analyze 按钮点击后完全无响应，直到浏览器 HTTP 超时中断连接
+   Server 线程继续运行（资源泄露）
+
+3. [MEDIUM] GitHub API 无重试 / 无 secondary rate limit 处理
+   文件: github.py L224–239
+   1001 页翻页中任意一页 429/403 → 整个 analyze 立即失败
+   多大项目并发 → rate limit 快速耗尽
+
+4. [LOW] SQLite 无 WAL mode，缓存无过期
+   文件: github.py L125–209
+   journal_mode=delete，高并发写时短暂锁竞争
+   缓存永不失效，旧数据不会更新
+
+5. [LOW] Layer 2 / PELT — 不是瓶颈
+   O(n)，n=200 < 5ms，无问题
+
+===========================================================================
+修复方案矩阵
+===========================================================================
+
+方案 A: random 分层改用别的策略
+
+  A1. 用 totalCount 直接计算 offset cursor（当前方案根本问题）
+      → GitHub GraphQL 不支持直接 OFFSET，只能 cursor pagination，无法跳过
+      → 唯一的 offset 方案就是逐页翻，本方案无效
+
+  A2. 放弃 random 层，改为 "early + recent + middle_fixed"
+      middle_fixed: 取 totalCount/2 附近，但只翻到 totalCount/200 页
+      对 totalCount=200000：翻 1000 页，同样慢
+      → 仍然是 O(totalCount/100) 问题
+
+  A3. 用 DESC 方向抓 n_recent_extra 作为 random 替代
+      e.g. 早期 100 + 最近 100 (无 random)
+      优点: 最多 2 页 GQL，耗时 <1s
+      缺点: 覆盖度差，丢失中间样本，对中间时段刷星检测力下降
+      实现成本: 极低
+
+  A4. random 层改为"近期偏移"：取 DESC 第 n_recent 到 n_recent+n_random 条
+      = 取最近 n_recent+n_random 条，切出中间段
+      优点: 最多 2 页，耗时 <1s；中间段仍有差异
+      缺点: 并非真正"随机中间"，仍偏近期
+      实现成本: 低
+
+  A5. 异步预计算 offset cursor（分批翻页，后台缓存游标）
+      为大 repo 预先建立 offset→cursor 映射表，分析时直接用
+      优点: 首次分析仍快
+      缺点: 需要后台任务，工程复杂度高
+      实现成本: 高
+
+  A6. 限制 _cursor_for_offset 最大翻页数（max_pages_for_random）
+      超出时 fallback 到 A3/A4
+      优点: 简单 safeguard，防止超时
+      缺点: 不解决根本问题，只是截断
+      实现成本: 极低（1 行代码）
+
+方案 B: 限制大项目 starrer_limit
+
+  B1. 在 api.py 中对 totalCount > N (如 10000) 的仓库强制 sampling="recent"
+      跳过 random 层，直接用 DESC 快速抓取
+      优点: 大项目反而更快（2 页 GQL）
+      缺点: 中间时段盲区更大，对大项目分析质量下降
+      实现成本: 低
+
+  B2. 在 fetch_stratified 中检测 rand_offset，
+      若 rand_offset > 页面成本上限（如 50 页 = offset>5000），
+      fallback 到 A4 策略
+      优点: 自动降级，用户无感知
+      实现成本: 低
+
+方案 C: 前端 streaming / poll
+
+  C1. Server-Sent Events (SSE): server 端 analyze 发进度事件
+      uvicorn 支持 SSE (StreamingResponse + text/event-stream)
+      前端显示实时进度 "fetching page 100/1000..."
+      优点: 用户看到进度，不觉得卡住
+      缺点: 不解决根本耗时问题，只改善 UX
+      实现成本: 中
+
+  C2. POST /api/analyze → 202 Accepted + task_id，
+      GET /api/analyze/{task_id} 轮询结果
+      优点: 浏览器不超时，用户可离开再回来查结果
+      缺点: 需要任务状态存储，工程复杂度中等
+      实现成本: 中
+
+  C3. WebSocket: 双向通信，进度推送
+      优点: 最佳 UX
+      缺点: 实现复杂，前端需改动较大
+      实现成本: 高
+
+方案 D: 先返回部分结果（early + recent），random 异步补
+
+  D1. analyze 分两阶段:
+      Phase 1 (< 3s): 抓 early + recent → 立即返回初始结果 (partial=True)
+      Phase 2 (后台): 抓 random → 更新缓存，下次刷新时返回完整结果
+      优点: 用户立即看到结果，质量逐步提升
+      缺点: 需要后台任务 + 缓存 partial 标记；首次结果质量略差
+      实现成本: 中
+
+  D2. 同 D1，但 Phase 2 通过 SSE/WS 推送更新结果到前端
+      优点: UX 最佳，结果渐进式更新
+      实现成本: 高
+
+===========================================================================
+推荐路径
+===========================================================================
+
+立竿见影（< 1 小时，防止卡死）:
+  方案 A6 + B2: 在 _cursor_for_offset 中加 max_pages=50 上限，
+    超出时 rand_offset fallback 到 n_early+1（取早期偏移后的下一段）
+  → 把最坏耗时从 27 分钟压到 < 30s
+
+中期改善（半天，根本解决）:
+  方案 A3/A4: 废弃 random 层的翻页实现，
+    改用 "recent_extra" 作为中间样本替代
+    对检测质量影响可接受（中间时段仍有近期偏移样本）
+
+长期 UX 改善（1~2 天）:
+  方案 C2（poll task）或 D1（immediate partial result）:
+    即使 random 层保留，用户也能立即看到 early+recent 的初步结果

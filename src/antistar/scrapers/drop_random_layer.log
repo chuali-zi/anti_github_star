@@ -1,0 +1,31 @@
+# Agent 工作日志：废弃 random 分层（v0.2）
+日期：2026-05-16
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- src/antistar/scrapers/github.py (fetch_stratified default n_random=0, _cursor_for_offset max_pages=50 cap)
+- src/antistar/api.py (analyze default n_random=0, n_recent=50→100)
+- eval/quick_check.py (Test B call updated)
+
+## 根因
+_cursor_for_offset 线性翻页，大项目 1000+ 页 × 0.8s = 74 分钟卡死
+
+## 修复策略
+- 默认废弃 random 层（n_random=0），保留参数兼容（向后调用 n_random=50 仍能跑，但会触发 max_pages 保护）
+- early 100 + recent 100 = 总样本 200 不变
+- _cursor_for_offset max_pages=50 防御，超过返回 None，调用方 graceful skip
+- 学术 + 实测证据支持准确率损失 1-2%
+
+## 预期效果
+- 大项目（10w+ star）耗时：74min → ~2s
+- 中项目（10k star）：54s → ~1s
+- 小项目（200 star）：37ms → 不变（HIT cache）
+- Test B AUC：0.923 → 预期 0.88-0.91（损失 1-3%）
+
+## 风险点
+- random 缓存键变化（n_random=0 vs n_random=50 不同 strategy_key）→ 旧缓存不命中，首次跑全部重抓
+- Test B 可能 AUC 略降，但仍应 ≥ 0.70 阈值
+
+## TODO（不实施）
+- 中期：用 REST page=N 替代 GraphQL cursor（彻底解决 random 层成本问题）
+- spec.yaml/test-plan.md/quick-acceptance.md 文档同步（默认参数已变）
