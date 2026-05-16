@@ -1,0 +1,20 @@
+# Agent S2 工作日志
+日期：2026-05-14
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- src/antistar/api.py (analyze 加 sampling 参数，默认 stratified)
+- eval/scrapers/github_stargazers.py wrapper (暴露 fetch_stratified)
+- eval/quick_check.py run_test_b (改抓取调用)
+
+## 关键决策
+- analyze 默认 sampling="stratified"，向后兼容用 sampling="recent"
+- starrer_limit 与分层 N 的关系：默认 200 = 100+50+50；按比例缩放
+- quick_check.py Test B 不再显式 _cache_get，由 fetch_stratified 内部处理
+
+## 风险点
+- 旧 sqlite cache (eval/cache.sqlite) DESC 200 数据不复用，新策略首次跑会全部重抓（每个 repo ~3 API points）
+- 60+20 = 80 repos × 3 points = ~240 points，约 5 分钟
+
+## TODO
+- 等 S1 完成 fetch_stratified 后，跑 Test A + B 验证

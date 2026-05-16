@@ -16,6 +16,7 @@ import os
 import re
 
 from antistar.scrapers import github as _github_scraper
+from antistar.scrapers.github import fetch_stratified as _fetch_stratified
 from antistar.scoring import layer2 as _layer2
 
 
@@ -61,6 +62,10 @@ def analyze(
     repo: str,
     github_token: str | None = None,
     starrer_limit: int = 200,
+    sampling: str = "stratified",
+    n_early: int = 100,
+    n_recent: int = 50,
+    n_random: int = 50,
 ) -> dict:
     """
     分析一个 GitHub 仓库的刷星情况。
@@ -69,7 +74,15 @@ def analyze(
     ----------
     repo          : 'owner/name' 或 'https://github.com/owner/name'
     github_token  : GitHub PAT；None → 读取 GITHUB_TOKEN 环境变量
-    starrer_limit : 抓取 stargazer 数量上限（默认 200）
+    starrer_limit : 抓取 stargazer 数量上限（默认 200）。
+                    当 sampling="stratified" 时，默认按 100+50+50=200 分层；
+                    若传入非默认值则按比例缩放 n_early/n_recent/n_random。
+    sampling      : "stratified"（默认）| "recent"
+                    - "stratified"：调用 fetch_stratified，兼顾早期/近期/随机样本
+                    - "recent"：调用旧 fetch（向后兼容）
+    n_early       : 分层抽样中最早期 stargazers 数量（仅 sampling="stratified" 时生效）
+    n_recent      : 分层抽样中最近期 stargazers 数量（仅 sampling="stratified" 时生效）
+    n_random      : 分层抽样中随机 stargazers 数量（仅 sampling="stratified" 时生效）
 
     Returns
     -------
@@ -83,7 +96,7 @@ def analyze(
     Raises
     ------
     RuntimeError  — 未设置 GITHUB_TOKEN
-    ValueError    — repo 格式无效
+    ValueError    — repo 格式无效 / sampling 值不合法
     """
     # a. 解析 repo
     owner, name = _parse_repo(repo)
@@ -98,11 +111,34 @@ def analyze(
         )
 
     # c. 抓取 stargazers
-    starrers = _github_scraper.fetch(
-        repo_full,
-        limit=starrer_limit,
-        token=token,
-    )
+    _DEFAULT_TOTAL = 200  # n_early + n_recent + n_random 默认合计
+    if sampling == "stratified":
+        # 当 starrer_limit 被用户调整时，按比例缩放各层数量
+        if starrer_limit != _DEFAULT_TOTAL:
+            scale = starrer_limit / _DEFAULT_TOTAL
+            _n_early = round(n_early * scale)
+            _n_recent = round(n_recent * scale)
+            _n_random = round(n_random * scale)
+        else:
+            _n_early, _n_recent, _n_random = n_early, n_recent, n_random
+        starrers = _fetch_stratified(
+            repo_full,
+            n_early=_n_early,
+            n_recent=_n_recent,
+            n_random=_n_random,
+            token=token,
+        )
+    elif sampling == "recent":
+        starrers = _github_scraper.fetch(
+            repo_full,
+            limit=starrer_limit,
+            token=token,
+        )
+    else:
+        raise ValueError(
+            f"sampling 参数值 {sampling!r} 不合法，"
+            "请使用 'stratified'（默认）或 'recent'。"
+        )
 
     # d. 提取 timestamps
     timestamps = [s.get("starred_at") for s in starrers]

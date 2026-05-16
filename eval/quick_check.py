@@ -234,27 +234,24 @@ def run_test_b(
 
         print(f"[Test B] ({i}/{total}) {repo_name} ...")
 
-        # 检查缓存
-        cached = github_stargazers._cache_get(repo_name, starrers_limit) if use_cache else None
-        if cached is not None:
-            cache_hits += 1
-            starrers = cached
-        else:
-            try:
-                starrers = github_stargazers.fetch(
-                    repo_name,
-                    limit=starrers_limit,
-                    use_cache=use_cache,
-                )
-                api_calls += 1
-            except RuntimeError as e:
-                print(f"  [WARN] 跳过 {repo_name}: {e}")
-                fake_rates.append(None)  # skipped repos 不计入指标
-                continue
-            except Exception as e:
-                print(f"  [WARN] 抓取失败 {repo_name}: {e}")
-                fake_rates.append(None)
-                continue
+        # 分层抽样抓取（fetch_stratified 内部已含缓存逻辑）
+        try:
+            starrers = github_stargazers.fetch_stratified(
+                repo_name,
+                n_early=100,
+                n_recent=50,
+                n_random=50,
+                use_cache=use_cache,
+            )
+            api_calls += 1
+        except RuntimeError as e:
+            print(f"  [WARN] 跳过 {repo_name}: {e}")
+            fake_rates.append(None)  # skipped repos 不计入指标
+            continue
+        except Exception as e:
+            print(f"  [WARN] 抓取失败 {repo_name}: {e}")
+            fake_rates.append(None)
+            continue
 
         result = layer2.analyze_repo(starrers)
         fake_rates.append(result["fake_rate"])

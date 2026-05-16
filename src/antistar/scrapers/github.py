@@ -8,12 +8,16 @@ GitHub GraphQL stargazer 抓取器，带 SQLite 本地缓存。
 - GITHUB_TOKEN 从环境变量或 .env 读取
 
 V0.1：基本功能可用，错误处理简单。
+V0.2：新增 fetch_stratified（分层抽样），独立缓存表 stargazers_cache_stratified。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+import random
 import sqlite3
 import time
 from pathlib import Path
@@ -46,6 +50,42 @@ _STARGAZERS_QUERY = """
 query($owner: String!, $name: String!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     stargazers(first: $first, after: $after, orderBy: {field: STARRED_AT, direction: DESC}) {
+      totalCount
+      pageInfo {
+        endCursor
+        hasNextPage
+      }
+      edges {
+        starredAt
+        node {
+          login
+          databaseId
+          createdAt
+          updatedAt
+          followers { totalCount }
+          following { totalCount }
+          repositories(privacy: PUBLIC) { totalCount }
+          gists(privacy: PUBLIC) { totalCount }
+          bio
+          websiteUrl
+          email
+          twitterUsername
+          avatarUrl
+          name
+          company
+          location
+        }
+      }
+    }
+  }
+}
+"""
+
+# Parameterised query used by fetch_stratified: direction is ASC or DESC.
+_STARGAZERS_QUERY_ORDERED = """
+query($owner: String!, $name: String!, $first: Int!, $after: String, $direction: OrderDirection!) {
+  repository(owner: $owner, name: $name) {
+    stargazers(first: $first, after: $after, orderBy: {field: STARRED_AT, direction: $direction}) {
       totalCount
       pageInfo {
         endCursor
@@ -118,6 +158,52 @@ def _cache_put(repo_name: str, limit: int, data: list[dict]) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO stargazers_cache VALUES (?, ?, ?, ?)",
         (repo_name, limit, datetime.datetime.utcnow().isoformat(), json.dumps(data)),
+    )
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 分层抽样专用缓存（独立表，避免污染旧 DESC 缓存）
+# ---------------------------------------------------------------------------
+
+def _get_connection_stratified() -> sqlite3.Connection:
+    """返回已建立 stargazers_cache_stratified 表的连接。"""
+    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(CACHE_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS stargazers_cache_stratified (
+            repo_name    TEXT NOT NULL,
+            strategy_key TEXT NOT NULL,
+            fetched_at   TEXT NOT NULL,
+            data         TEXT NOT NULL,
+            PRIMARY KEY (repo_name, strategy_key)
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def _stratified_cache_get(repo_name: str, strategy_key: str) -> Optional[list[dict]]:
+    """从分层缓存读取；未命中返回 None。"""
+    conn = _get_connection_stratified()
+    row = conn.execute(
+        "SELECT data FROM stargazers_cache_stratified WHERE repo_name=? AND strategy_key=?",
+        (repo_name, strategy_key),
+    ).fetchone()
+    conn.close()
+    if row:
+        return json.loads(row[0])
+    return None
+
+
+def _stratified_cache_put(repo_name: str, strategy_key: str, data: list[dict]) -> None:
+    """写入分层缓存。"""
+    import datetime
+    conn = _get_connection_stratified()
+    conn.execute(
+        "INSERT OR REPLACE INTO stargazers_cache_stratified VALUES (?, ?, ?, ?)",
+        (repo_name, strategy_key, datetime.datetime.utcnow().isoformat(), json.dumps(data)),
     )
     conn.commit()
     conn.close()
@@ -255,3 +341,265 @@ def fetch(
 
 # 别名：与旧代码兼容
 fetch_stargazers = fetch
+
+
+# ---------------------------------------------------------------------------
+# 分层抽样（fetch_stratified）
+# ---------------------------------------------------------------------------
+
+def _fetch_with_order(
+    token: str,
+    owner: str,
+    name: str,
+    first: int,
+    direction: str,  # "ASC" or "DESC"
+    after: Optional[str] = None,
+    sleep_between_pages: float = 0.5,
+    max_items: Optional[int] = None,
+) -> tuple[list[dict], int, Optional[str]]:
+    """
+    用参数化方向拉取一批 stargazers。
+
+    Returns
+    -------
+    (starrers, total_count, last_cursor)
+      - starrers: 已展平的用户列表（最多 max_items 条，None 表示 first 条）
+      - total_count: 仓库总 star 数（第一页返回值）
+      - last_cursor: 最后一页的 endCursor（供调用方计算 offset 游标用）
+    """
+    starrers: list[dict] = []
+    total_count: int = 0
+    cursor: Optional[str] = after
+    limit = max_items if max_items is not None else first
+    page_size = min(100, first)
+
+    while len(starrers) < limit:
+        remaining = limit - len(starrers)
+        variables: dict = {
+            "owner": owner,
+            "name": name,
+            "first": min(page_size, remaining),
+            "after": cursor,
+            "direction": direction,
+        }
+        data = _gql_request(token, _STARGAZERS_QUERY_ORDERED, variables)
+        repo_data = data.get("repository")
+        if repo_data is None:
+            break
+
+        sg = repo_data["stargazers"]
+        if total_count == 0:
+            total_count = sg.get("totalCount", 0)
+
+        edges = sg.get("edges") or []
+        for edge in edges:
+            if edge and edge.get("node"):
+                starrers.append(_flatten_stargazer(edge))
+
+        page_info = sg.get("pageInfo", {})
+        last_cursor: Optional[str] = page_info.get("endCursor")
+        if not page_info.get("hasNextPage") or not edges:
+            break
+        cursor = last_cursor
+
+        if len(starrers) < limit and sleep_between_pages > 0:
+            time.sleep(sleep_between_pages)
+
+    return starrers, total_count, cursor
+
+
+def _cursor_for_offset(
+    token: str,
+    owner: str,
+    name: str,
+    offset: int,
+    sleep_between_pages: float = 0.5,
+) -> Optional[str]:
+    """
+    通过逐页翻到第 offset 条记录前，返回该位置的 endCursor（用于随机分层）。
+
+    使用 ASC 方向，每次取 100 条，跳到 offset // 100 页，
+    返回该页最后一条的 endCursor（即第 offset 条之前的游标）。
+
+    对于 n_random <= 100 的典型用量，最多只需 1~2 次请求。
+    """
+    target_page = offset // 100  # 0-indexed 页码
+    cursor: Optional[str] = None
+
+    for page_idx in range(target_page + 1):
+        # 最后一页只取到 offset % 100，但我们需要的是该页末尾游标
+        first = 100
+        variables: dict = {
+            "owner": owner,
+            "name": name,
+            "first": first,
+            "after": cursor,
+            "direction": "ASC",
+        }
+        data = _gql_request(token, _STARGAZERS_QUERY_ORDERED, variables)
+        repo_data = data.get("repository")
+        if repo_data is None:
+            return None
+        sg = repo_data["stargazers"]
+        page_info = sg.get("pageInfo", {})
+        cursor = page_info.get("endCursor")
+        if not page_info.get("hasNextPage"):
+            return cursor  # 已到末尾，返回当前游标
+        if page_idx < target_page and sleep_between_pages > 0:
+            time.sleep(sleep_between_pages)
+
+    return cursor
+
+
+def fetch_stratified(
+    repo_name: str,
+    n_early: int = 100,
+    n_recent: int = 50,
+    n_random: int = 50,
+    use_cache: bool = True,
+    token: Optional[str] = None,
+    sleep_between_pages: float = 0.5,
+) -> list[dict]:
+    """
+    分层抽样获取 stargazers，平衡跟风 star 干扰 vs 黑产识别。
+
+    Strategy:
+      - n_early:  GraphQL ASC orderBy STARRED_AT，取最早的 n_early 个
+      - n_recent: GraphQL DESC orderBy STARRED_AT，取最新的 n_recent 个
+      - n_random: 先获取 totalCount，用 hash(repo_name) 派生 seed，
+                  随机选一个中间 offset，ASC 方向抓 n_random 个
+
+    Fallback for small repos (totalCount < n_early + n_recent + n_random):
+      - 直接 ASC 抓全量，去重后返回
+
+    Cache key: strategy_key = "E{n_early}_R{n_recent}_RND{n_random}"
+    独立表 stargazers_cache_stratified，不污染旧 DESC 缓存。
+
+    Parameters
+    ----------
+    repo_name : 'owner/repo' 格式
+    n_early   : 最早层样本数
+    n_recent  : 最新层样本数
+    n_random  : 随机中间层样本数
+    use_cache : True → 先查分层缓存
+    token     : GitHub PAT；None → 从 GITHUB_TOKEN 环境变量读取
+    sleep_between_pages : 翻页间隔（秒）
+
+    Returns
+    -------
+    list[dict] — 去重后的用户 profile 列表（字段同 fetch()）
+    """
+    strategy_key = f"E{n_early}_R{n_recent}_RND{n_random}"
+
+    if use_cache:
+        cached = _stratified_cache_get(repo_name, strategy_key)
+        if cached is not None:
+            return cached
+
+    _token = token or os.environ.get("GITHUB_TOKEN")
+    if not _token:
+        raise RuntimeError(
+            "GITHUB_TOKEN 未设置。请在 eval/.env 中配置，或用 --no-token 跳过 Test B。\n"
+            "参考 eval/.env.example"
+        )
+
+    owner, name = _parse_repo(repo_name)
+
+    # ------------------------------------------------------------------
+    # Step 1：早期层（ASC）+ 获取 totalCount
+    # ------------------------------------------------------------------
+    early_starrers, total_count, _ = _fetch_with_order(
+        _token, owner, name,
+        first=n_early,
+        direction="ASC",
+        max_items=n_early,
+        sleep_between_pages=sleep_between_pages,
+    )
+
+    # ------------------------------------------------------------------
+    # 小项目 fallback：totalCount 不足三层之和，ASC 全量抓取
+    # ------------------------------------------------------------------
+    n_total_needed = n_early + n_recent + n_random
+    if total_count > 0 and total_count < n_total_needed:
+        # 已抓的 early_starrers 可能就是全量（若 total_count <= n_early）
+        if total_count <= n_early:
+            result = _dedup_by_login(early_starrers)
+        else:
+            # 补全：继续 ASC 抓剩余部分
+            all_starrers, _, _ = _fetch_with_order(
+                _token, owner, name,
+                first=total_count,
+                direction="ASC",
+                max_items=total_count,
+                sleep_between_pages=sleep_between_pages,
+            )
+            result = _dedup_by_login(all_starrers)
+        if use_cache:
+            _stratified_cache_put(repo_name, strategy_key, result)
+        return result
+
+    # ------------------------------------------------------------------
+    # Step 2：最新层（DESC）
+    # ------------------------------------------------------------------
+    recent_starrers, _, _ = _fetch_with_order(
+        _token, owner, name,
+        first=n_recent,
+        direction="DESC",
+        max_items=n_recent,
+        sleep_between_pages=sleep_between_pages,
+    )
+
+    # ------------------------------------------------------------------
+    # Step 3：随机中间层
+    # random seed 从 repo_name hash 派生，保证同 repo 重跑结果一致
+    # ------------------------------------------------------------------
+    random_starrers: list[dict] = []
+    if total_count > n_early + n_recent and n_random > 0:
+        seed_int = int(hashlib.md5(repo_name.encode()).hexdigest(), 16) & 0xFFFF_FFFF
+        rng = random.Random(seed_int)
+
+        # 可用的"中间段"范围：跳过前 n_early 和后 n_recent 条
+        safe_start = n_early
+        safe_end = max(safe_start, total_count - n_recent - n_random)
+        if safe_end > safe_start:
+            rand_offset = rng.randint(safe_start, safe_end)
+        else:
+            rand_offset = safe_start
+
+        # 翻到 rand_offset 位置，再抓 n_random 条
+        offset_cursor = _cursor_for_offset(
+            _token, owner, name, rand_offset,
+            sleep_between_pages=sleep_between_pages,
+        )
+        rand_batch, _, _ = _fetch_with_order(
+            _token, owner, name,
+            first=n_random,
+            direction="ASC",
+            after=offset_cursor,
+            max_items=n_random,
+            sleep_between_pages=sleep_between_pages,
+        )
+        random_starrers = rand_batch
+
+    # ------------------------------------------------------------------
+    # Step 4：合并去重
+    # ------------------------------------------------------------------
+    combined = early_starrers + recent_starrers + random_starrers
+    result = _dedup_by_login(combined)
+
+    if use_cache:
+        _stratified_cache_put(repo_name, strategy_key, result)
+
+    return result
+
+
+def _dedup_by_login(starrers: list[dict]) -> list[dict]:
+    """按 actor_login 去重，保留首次出现的记录。"""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for s in starrers:
+        login = s.get("actor_login") or ""
+        if login not in seen:
+            seen.add(login)
+            out.append(s)
+    return out

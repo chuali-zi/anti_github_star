@@ -1,0 +1,34 @@
+# Agent S1 工作日志
+日期：2026-05-14
+分支：experimental/stratified-stargazer-sampling
+
+## 改动文件
+- src/antistar/scrapers/github.py (加 fetch_stratified, _fetch_with_order, _cursor_for_offset, _dedup_by_login, 分层缓存 helpers, _STARGAZERS_QUERY_ORDERED, 新 imports)
+- src/antistar/scrapers/__init__.py (暴露 fetch, fetch_stargazers, fetch_stratified)
+
+## 关键设计决策
+- 缓存表新增 stargazers_cache_stratified，避免污染旧 DESC 缓存（fetch() 仍读写 stargazers_cache）
+- strategy_key 格式：E{n_early}_R{n_recent}_RND{n_random}，例如 "E100_R50_RND50"
+- 三层抽样：n_early 走 ASC，n_recent 走 DESC，n_random 走 ASC + 随机 cursor offset
+- 随机分层用 hash(repo_name) % 0xFFFFFFFF 派生 seed，保证同 repo 重跑结果一致
+- offset cursor：_cursor_for_offset 翻到 offset//100 页，取该页 endCursor，再接着抓 n_random 条
+- 小项目 fallback：if totalCount < n_early + n_recent + n_random → 全量 ASC，去重后返回
+- _STARGAZERS_QUERY_ORDERED：新增 $direction: OrderDirection! 变量，统一 ASC/DESC query
+- _fetch_with_order 返回 (starrers, total_count, last_cursor) 三元组，供 fallback 判断 totalCount
+
+## API cost 估算（默认参数 E100_R50_RND50）
+- 早期层：ceil(100/100) = 1 page
+- 最新层：ceil(50/100) = 1 page
+- 随机层：offset 翻页 1~2 次 + 1 page 抓数据 ≈ 2-3 次
+- 合计约 4-5 API points（对比旧 fetch limit=200 约 2 points，稍多但分布更均匀）
+
+## 风险点
+- random 分层只抓一个连续 page，不是严格均匀随机；对工程场景足够
+- _cursor_for_offset 按 100 条/页翻页，offset 越大 API 成本越高；默认参数下 rand_offset 在中间段，最多翻 ~totalCount/200 页
+- ASC + DESC 两个 query string 都用 _STARGAZERS_QUERY_ORDERED，统一但多传一个 $direction 变量
+- 如果 GitHub API 不支持 OrderDirection! 枚举变量（罕见情况），可退化为两个常量 query；当前实现先用变量方式
+
+## TODO
+- 等 S2 完成 api.py + eval 集成后，跑 Test B 看新 baseline
+- 可扩展：seed 从外部传入，支持多次不同随机抽样做 bootstrap
+- 可优化：_cursor_for_offset 改用 startCursor + before 跳到末尾附近，减少 DESC 层的额外开销
