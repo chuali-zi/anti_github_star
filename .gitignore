@@ -1,3 +1,8 @@
+# ============================================================
+# antistar .gitignore
+# ============================================================
+
+# -------- Python --------
 __pycache__/
 *.pyc
 *.pyo
@@ -5,11 +10,62 @@ __pycache__/
 .Python
 *.egg-info/
 .pytest_cache/
+*.swp
+*.swo
+*~
+
+# -------- Secrets / Env --------
 .env
+.env.local
+.env.*.local
+*.key
+*.pem
+*.crt
+secrets/
+credentials/
+
+# -------- Local Claude Code per-user settings --------
+# Allowlist / settings vary by user, should not be shared
+.claude/settings.local.json
+.claude/cache/
+
+# -------- Heavy data (not for git) --------
 test/StarScout/
 eval/cache.sqlite
+eval/cache.sqlite-journal
+eval/cache.sqlite-wal
+eval/cache.sqlite-shm
+
+# -------- Generated reports / runtime artifacts --------
 eval/quick_check_reports/
+test/clone.log
+
+# -------- Temporary dev files --------
+nohup.out
+server*.log
+server_v*.log
+*_server.log
+/tmp/
+
+# Per-session response captures (test scripts dump these)
+tmp_*.json
+react_v*.json
+visual_v*.json
+tex_v*.json
+*_resp.json
+
+# Process tracking
+*.pid
+
+# -------- IDE / OS --------
 .vscode/
 .idea/
+*.iml
 Thumbs.db
 .DS_Store
+desktop.ini
+
+# -------- Node / Frontend (future-proof) --------
+node_modules/
+dist/
+.cache/

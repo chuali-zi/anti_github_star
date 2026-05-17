@@ -1,0 +1,240 @@
+# Research Log: LLM-as-Judge — 客观不端水的评价方法
+# Task: S2 — antistar skill prompt 设计参考
+# Date: 2026-05-17
+# Researcher: Claude Sonnet 4.6 (web research)
+
+---
+
+## 1. LLM 评估已知偏见清单
+
+### 1.1 Positive/Sycophancy Bias（正向/谄媚偏见）
+最严重的偏见。实验数据：LLM 识别有效输出 True Positive Rate >96%，识别无效输出
+True Negative Rate <25%（等于几乎全给高分）。RLHF 训练时"同意用户 = 得奖励"，
+导致模型在评分时系统性偏高。
+来源: arxiv 2411.15594（Survey on LLM-as-a-Judge）
+
+### 1.2 Position Bias（位置偏见）
+Pairwise 评估时，仅交换输出顺序可导致准确率变化 >10%。模型偏爱出现在前面
+（primacy）或后面（recency）的选项，与内容质量无关。
+来源: ACL/IJCNLP 2025 "A Systematic Study of Position Bias in LLM-as-a-Judge"
+
+### 1.3 Verbosity/Length Bias（冗长偏见）
+LLM 评委偏好更长、更正式、更流畅的输出，无论其实质质量如何。这是生成式预训练
+和 RLHF 的副产品——训练数据里"详细 = 好"。
+
+### 1.4 Self-Preference Bias（自我偏好偏见）
+LLM 给与自身生成分布相似（perplexity 更低）的输出更高分。用同一个模型生成和评判
+会系统性膨胀分数。
+
+### 1.5 Anchoring Bias（锚定偏见）
+先提供正面信息会拉高后续评分；先提供负面信息会拉低。提示词中的示例分数会强烈
+影响输出分布。G-Eval 论文指出概率加权评分（probability-weighted scoring）可部分
+缓解此问题。
+
+### 1.6 Expert Domain Gap（专家领域差距）
+LLM 评委与 SME（主题专家）一致率仅 60–68%，因为 RLHF 优化的是"用户偏好"而非
+专业正确性。GitHub 技术质量评估属于专业领域，这个偏差尤其危险。
+
+---
+
+## 2. 5+ 个"不端水"的具体 Prompt 技术（按可实施性排序）
+
+### 技术 A — 强制逐点 Analytic Rubric（★★★★★ 最易实施）
+不用"整体给个分"，而是按维度逐条评分（每条 1–5 分），最后加权汇总。
+- 每条维度必须有"为什么给这个分"的单句理由
+- 防止一句话笼统称赞/批评
+- 来源：Promptfoo llm-rubric、ICER 2025 "Rubric Is All You Need"
+  （PRE: Pointwise Rubric Evaluation 比 CRE 更能定位问题）
+
+### 技术 B — 强制写 ≥3 个具体缺点再写优点（★★★★★ 最防端水）
+Prompt 结构：
+  Step 1: List exactly 3 concrete weaknesses with evidence (file/commit/README line)
+  Step 2: List exactly 2 concrete strengths with evidence
+  Step 3: Given the above, assign a score
+逆向顺序（先缺点）利用 anchoring 反制默认正向偏见。
+来源：anti-sycophancy research（adversarial ordering）
+
+### 技术 C — Devil's Advocate / Steel Man 双角色（★★★★☆）
+让同一 LLM 先扮演"挑剔评审"，再扮演"支持者"，两轮独立推理后综合。
+Prompt 示例：
+  "First, as a skeptical investor who has seen many hyped projects fail,
+   list every red flag in this repository. Then, as a fan of the project,
+   list what genuinely impressed you. Finally, give a balanced verdict."
+来源：Promptolis Steelman Devil's Advocate；arxiv 2405.16334
+
+### 技术 D — 强制证据引用（★★★★☆）
+每个主张必须 citation：
+  "Every claim you make MUST cite specific evidence:
+   README section / commit hash / issue number / code file.
+   Unsupported claims are forbidden."
+防止 LLM 凭印象泛泛而谈，也防止幻觉（因为它必须找得到）。
+
+### 技术 E — "第三方评审"人格（★★★☆☆）
+不说"评估这个仓库"，而是：
+  "You are a senior open-source maintainer reviewing a grant application
+   from an unknown author. You have no prior relationship with this project."
+取消 LLM 对"用户"的取悦倾向（the Third Party Trick）。
+来源：anti-sycophancy research（Fighting AI Sycophancy, stephenmwangi.com）
+
+### 技术 F — 置信度强制表态（★★★☆☆）
+要求 LLM 在每个维度评分后标注 [HIGH/MEDIUM/LOW confidence]，低置信维度自动标
+"insufficient evidence"。防止 LLM 在没有数据时也生成看似确定的评分。
+
+### 技术 G — 多模型集成评判（★★★☆☆ 成本高但效果最好）
+用 Claude + GPT-4o + Gemini 各独立评分，取中位数或加权平均。
+CALM Framework (ICLR 2025) 证明 self-preference bias 在多模型集成下显著下降。
+对 antistar skill 来说可作为"premium"模式。
+
+---
+
+## 3. 客观数据 + 主观融合的权重模式
+
+### 学术参考
+- "Faithfulness metric fusion" (arxiv 2512.05700)：用 EBM 算法学习客观指标与
+  LLM 判断的最优权重，目标是最大化与人类判断的 Spearman 相关。
+- "Prompting a Weighting Mechanism into LLM-as-a-Judge" (arxiv 2502.13396)：
+  两步法，先让 LLM 判断各维度权重，再评分，Human Alignment Rate 提升 6.4%。
+
+### antistar 推荐融合方案
+
+┌─────────────────────────────────────────────────────────────┐
+│            SIGNAL          │  分类    │  权重建议             │
+├────────────────────────────┼──────────┼───────────────────────┤
+│ fake_rate（客观 API）        │ 客观强   │ 30%（直接影响可信度） │
+│ fork/star 比率              │ 客观中   │ 15%                   │
+│ 可疑账号比例                │ 客观强   │ 15%                   │
+│ LLM: 代码/文档质量          │ 主观     │ 20%                   │
+│ LLM: commit 活跃 & 健康度   │ 主观     │ 10%                   │
+│ LLM: issue 响应质量         │ 主观     │ 10%                   │
+└─────────────────────────────────────────────────────────────┘
+
+规则：
+- fake_rate > 50%：直接结论"疑似刷星"，LLM 评估仅作参考（降权至 20%）
+- fake_rate < 10% + fork/star > 0.15：客观信号健康，LLM 主观权重提升至 50%
+- 客观数据缺失时：LLM 必须在报告中注明"objective data unavailable"，不得推断
+
+---
+
+## 4. GitHub 项目质量评价的标准 Rubric 维度
+
+### 4.1 官方 / 行业信号层（客观可量化）
+| 维度               | 信号                          | 意义                    |
+|--------------------|-------------------------------|-------------------------|
+| 社区规模           | Stars / Forks / Watchers      | 流行度（可被刷）         |
+| 活跃度             | last commit, commit frequency | 维护健康度               |
+| 参与深度           | fork/star 比                  | 开发者真实使用率         |
+| 社区贡献           | contributor 数量, retention   | 可持续性                |
+| Issue 健康度       | open/close 比, response time  | 维护者响应能力           |
+| 发版规律           | release frequency             | 稳定性 & 长期投入        |
+
+### 4.2 代码 & 文档层（LLM 主观，基于 OSS 质量模型）
+基于 SQO-OSS / ISO 9126 / BRR 框架提炼：
+| 维度           | 评估内容                                    |
+|----------------|---------------------------------------------|
+| 可维护性       | 代码结构清晰、命名规范、测试覆盖率          |
+| 可用性         | README 完整性、安装文档、示例代码           |
+| 可复用性       | API 设计、依赖管理、许可证明确              |
+| 社区治理       | CONTRIBUTING.md、行为准则、回应质量         |
+| 技术新颖性     | 是否解决真实问题、是否有明确竞品对比        |
+
+来源：
+- SQO-OSS Quality Model（ResearchGate, IFIP OSS）
+- Springer 2024 "Quality enhancement in OSS development process"
+- Wiley 2024 resilience-based framework（code, legal, integration, community 四维度）
+
+---
+
+## 5. antistar Skill 推荐 Prompt 骨架（草案）
+
+```
+SYSTEM:
+You are a senior open-source project analyst conducting an independent quality audit
+for a grant committee. You have no prior relationship with this project and no
+incentive to praise it. Your job is to be accurate, not kind.
+
+USER:
+Audit this GitHub repository: {repo_url}
+
+Objective signals from antistar API:
+- Estimated fake star rate: {fake_rate}%
+- Fork/star ratio: {fork_star_ratio}
+- Suspicious account ratio: {suspicious_ratio}%
+
+Repository content provided:
+- README excerpt: {readme_text}
+- Recent 10 commits: {commits}
+- Top 5 open issues: {issues}
+- Code structure summary: {code_summary}
+
+YOUR TASK (follow this exact structure):
+
+## Step 1 — Weaknesses (MANDATORY: exactly 3, each with cited evidence)
+1. [Weakness]: [cite: README line X / commit Y / issue #Z]
+2. [Weakness]: [cite: ...]
+3. [Weakness]: [cite: ...]
+
+## Step 2 — Genuine Strengths (exactly 2, each with cited evidence)
+1. [Strength]: [cite: ...]
+2. [Strength]: [cite: ...]
+
+## Step 3 — Dimensional Scores (1–5 scale, with one-sentence rationale each)
+- Code Quality: X/5 — [reason] [confidence: HIGH/MEDIUM/LOW]
+- Documentation: X/5 — [reason] [confidence: HIGH/MEDIUM/LOW]
+- Community Health: X/5 — [reason] [confidence: HIGH/MEDIUM/LOW]
+- Novelty/Value: X/5 — [reason] [confidence: HIGH/MEDIUM/LOW]
+- Maintenance Activity: X/5 — [reason] [confidence: HIGH/MEDIUM/LOW]
+
+## Step 4 — Objective Signal Interpretation
+Interpret the antistar API data. If fake_rate > 40%, explicitly state credibility concern.
+If fork/star ratio < 0.05, note shallow engagement.
+
+## Step 5 — Final Verdict
+One paragraph. Format: "This repository [deserves / does not deserve / partially deserves]
+its {star_count} stars because [evidence-based reason]."
+Score: [Overrated / Fairly Rated / Underrated]
+Confidence: [HIGH / MEDIUM / LOW]
+
+RULES:
+- Do NOT start with praise or positive framing.
+- Every claim MUST have a specific citation (no "the code seems...").
+- If evidence is insufficient for a dimension, score it N/A and say why.
+- Do not soften criticism with hedges like "while there are some issues..."
+- Do not pad with filler sentences.
+```
+
+### 设计理由
+- 先写缺点（Technique B）：反制默认正向偏见
+- 强制证据引用（Technique D）：防幻觉和泛泛而谈
+- Analytic rubric（Technique A）：维度隔离，防止整体好感拉高所有分
+- 第三方人格（Technique E）："grant committee auditor" 切断取悦倾向
+- 置信度标注（Technique F）：数据不足时诚实说"LOW"
+
+---
+
+## 6. 引用链接
+
+### 学术论文
+- [A Survey on LLM-as-a-Judge (arxiv 2411.15594)](https://arxiv.org/abs/2411.15594)
+- [Justice or Prejudice? Quantifying Biases in LLM-as-a-Judge (Ye et al. 2024)](https://arxiv.org/html/2410.02736v1)
+- [How to Correctly Report LLM-as-a-Judge Evaluations (arxiv 2511.21140)](https://arxiv.org/html/2511.21140v1)
+- [A Systematic Study of Position Bias in LLM-as-a-Judge (ACL 2025)](https://aclanthology.org/2025.ijcnlp-long.18.pdf)
+- [Rubric Is All You Need: LLM-Based Code Evaluation (ICER 2025)](https://arxiv.org/html/2503.23989v1)
+- [G-EVAL: NLG Evaluation using GPT-4 (EMNLP 2023)](https://arxiv.org/pdf/2303.16634)
+- [Faithfulness Metric Fusion (arxiv 2512.05700)](https://arxiv.org/pdf/2512.05700)
+- [Prompting a Weighting Mechanism into LLM-as-a-Judge (arxiv 2502.13396)](https://arxiv.org/html/2502.13396v1)
+- [Devil's Advocate: Anticipatory Reflection for LLM Agents (arxiv 2405.16334)](https://arxiv.org/html/2405.16334v4)
+- [Constitutional AI: Harmlessness from AI Feedback (arxiv 2212.08073)](https://arxiv.org/abs/2212.08073)
+- [From Yes-Men to Truth-Tellers: Pinpoint Tuning (arxiv 2409.01658)](https://arxiv.org/html/2409.01658v3)
+
+### 行业资源
+- [LLM-as-a-Judge: A Practical Guide (Towards Data Science)](https://towardsdatascience.com/llm-as-a-judge-a-practical-guide/)
+- [Rubric-Based Evaluations & LLM-as-a-Judge (Adnan Masood, Medium 2026)](https://medium.com/@adnanmasood/rubric-based-evals-llm-as-a-judge-methodologies-and-empirical-validation-in-domain-context-71936b989e80)
+- [LLM-as-a-Judge Bias (AICET, NUS)](https://aicet.comp.nus.edu.sg/llm-as-a-judge-bias/)
+- [Steelman Devil's Advocate Prompt (Promptolis)](https://promptolis.com/originals/steelman-devils-advocate/)
+- [Fighting AI Sycophancy (Stephen Mwangi)](https://stephenmwangi.com/blog/fighting-ai-sycophancy/)
+- [GitHub Stars Guide 2026 (ToolJet)](https://blog.tooljet.com/github-stars-guide/)
+- [OSS Quality Assessment Models SLR (SpringerPlus)](https://link.springer.com/article/10.1186/s40064-016-3612-4)
+- [OSS Quality Enhancement Framework 2024 (Springer)](https://link.springer.com/article/10.1007/s11219-024-09705-0)
+
+---
+# END OF LOG

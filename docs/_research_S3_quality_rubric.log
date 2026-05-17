@@ -1,0 +1,206 @@
+# _research_S3_quality_rubric.log
+# 深度研究：开源"质量评分"体系 → antistar skill 维度借鉴
+# 日期：2026-05-17 | 分支：experimental/accuracy-boost-v1
+# 研究员：Agent (Claude Sonnet 4.6)
+
+---
+
+## 1. 五大评分体系对比表
+
+| 体系 | 核心维度 | 数据源 | 评分公式/逻辑 | 局限性 |
+|---|---|---|---|---|
+| **OSSF Scorecard** | 20 项 security checks（Binary-Artifacts / Branch-Protection / CI-Tests / CII-Best-Practices / Code-Review / Contributors / Dangerous-Workflow / Dependency-Update-Tool / Fuzzing / License / Maintained / Packaging / Pinned-Dependencies / SAST / SBOM / Security-Policy / Signed-Releases / Token-Permissions / Vulnerabilities / Webhooks） | GitHub API + OSV漏洞库 + OpenSSF Badge API | 每项 0-10，汇总加权均值；Branch-Protection 分 5 层递进；Code-Review 从 10 开始按未审查变更扣分 | 纯安全/流程导向，不衡量"代码实际质量"；需仓库跑过 Action 才有结果 |
+| **OSSF Criticality Score** | 10 个活跃度/影响力信号：created_since(-1权重 → 越旧越好) / updated_since(-1 → 越新越好) / contributor_count(×2) / org_count / commit_frequency / recent_releases_count / closed_issues_count / updated_issues_count / comment_frequency / dependents_count(×2) | GitHub API + deps.dev BigQuery | 公式：score = Σ(αᵢ × log(1+Sᵢ) / log(1+Tᵢ)) / Σαᵢ，各信号归一化后加权平均，结果 0-1 | 衡量"重要性/影响力"而非"质量"；高活跃度低质量代码同样可得高分 |
+| **CHAOSS Metrics** | 80+ 指标，核心四维：Time to First Response / Change Request Closure Ratio / Contributor Absence Factor (Bus Factor) / Release Frequency | GrimoireLab / Augur 采集 GitHub/GitLab/邮件列表 | 无单一公式；Starter Project Health Model 将四维综合评估为健康度 | 需要额外工具链（GrimoireLab）；80+ 指标难以全部覆盖；无法直接得到单一分数 |
+| **Snyk Advisor** | Popularity(下载量移动均值12月) / Security(直接+间接依赖漏洞) / Maintenance(版本发布节奏+PR/issue活跃) / Community(贡献者数量+CoC+PR互动) | npm registry + GitHub API + Snyk CVE库 | 四维加权合并为 0-100 健康分；Maintenance 状态：Healthy/Sustainable/Inactive/Discontinued | 面向 npm 包；GitHub 纯 repo 无 registry 下载数时难以套用 Popularity 维度 |
+| **npms.io 公式** | Quality(×0.30)：健康/测试/文档/Branding；Maintenance(×0.35)：发布频率/issue关闭率/漏洞修复；Popularity(×0.35)：下载量/star/贡献者 | npm registry + GitHub API | final = 0.30Q + 0.35M + 0.35P；deprecated → α=0，not stable → α=0.5，stable → α=1；Carefulness 子分 = (license×0.33 + linters×0.13 + readme×0.38 + ignore×0.08 + changelog×0.08) × α | 已废弃（npms.io 无新维护）；star 计入 Popularity 存在循环论证；issue 关闭率可被 bot 操控 |
+| **deps.dev (Google Open Source Insights)** | 依赖图 / 许可证 / 已知漏洞(OSV) / OpenSSF Scorecard 数据 / OSS-Fuzz 覆盖率 / 传递依赖数 / 被依赖数(dependents) | npm/PyPI/Go/Maven/Cargo registry + OSV + GitHub + OSS-Fuzz | 不输出单一分数；提供结构化信号供开发者自行判断；Criticality Score 以 dependents 为核心信号 | 不做综合打分；主要面向依赖分析场景，不直接回答"star 是否配得上" |
+
+---
+
+## 2. "值得 X 星" vs "配不上 X 星" 客观信号清单（按 ROI 排序）
+
+### 高 ROI 信号（GitHub API 直接可得，判断力强）
+
+| 排名 | 信号 | "值得"阈值 | "配不上"危险线 | 数据来源 |
+|---|---|---|---|---|
+| 1 | **fork/star 比率** | ≥ 0.10（10% 以上） | < 0.05（常见操控水平） | `repos/{owner}/{repo}`: forks_count / stargazers_count |
+| 2 | **watcher/star 比率** | ≥ 0.005 | < 0.001 | 同上: subscribers_count / stargazers_count |
+| 3 | **最后 push 距今天数** | ≤ 180 天 | > 730 天（2年无提交） | `repos/{owner}/{repo}`: pushed_at |
+| 4 | **过去 90 天 commit 频率** | ≥ 1/周 → OSSF Maintained 满分 | 0 commit（archived 或完全休眠） | `/stats/commit_activity` |
+| 5 | **open_issues_count / total_stars** | < 0.05（issue 少但质量高） | > 0.5 且无回复（issue 堆积） | `repos/{owner}/{repo}`: open_issues_count |
+| 6 | **Bus Factor（最小贡献者覆盖 50% commit 的人数）** | ≥ 3 人 | = 1（单人依赖，半年无新贡献者） | `/stats/contributors` 计算 |
+| 7 | **贡献者组织多样性（org_count）** | ≥ 3 个不同组织 | 全部同一组织或全部个人（无公司背书） | `/stats/contributors` + 用户 company 字段 |
+| 8 | **最近一次 release 距今天数** | ≤ 365 天 | > 730 天且有 open issue | `/releases/latest` |
+| 9 | **star 增长曲线形态** | 稳定增长曲线 | 24-48h 内竖直尖刺（viral spike 后归零） | GHArchive 或 star-history.com 数据 |
+| 10 | **subscriber/stargazer 增长同步性** | 同步增长 | star 暴增但 subscriber 无变化（lockstep fake） | 时间序列对比 |
+
+### 中 ROI 信号（需二次抓取或推断）
+
+| 信号 | 说明 | 来源 |
+|---|---|---|
+| **OSSF Scorecard 分** | 0-10，通过 API 直接查询，无需自己跑 | `https://api.securityscorecards.dev/projects/github.com/{owner}/{repo}` |
+| **Time to First Response (median)** | 中位首次响应时间 < 48h 为健康 | 需遍历 issues（成本高）或 CHAOSS 工具 |
+| **Issue 关闭率（closed/opened 比）** | > 0.8 表明维护积极 | GraphQL /issues?state=all 统计 |
+| **依赖他人数（dependents_count）** | 被多少 repo 依赖（OSSF Criticality Score 权重最高，×2） | GitHub Dependency graph 或 deps.dev API |
+| **许可证 OSI 兼容性** | 无许可证或 AGPL/无 → 商业使用风险 | `repos/{owner}/{repo}`: license.spdx_id |
+| **是否有 SECURITY.md** | 安全漏洞联系方式 | Contents API: `SECURITY.md` |
+| **README 质量（有/无，长度）** | 有详细 README vs 空白 | `/readme` 端点 |
+| **CI 配置（workflows 存在）** | 有 CI 测试 → 维护者关注代码健康 | `/contents/.github/workflows` |
+
+### "配不上 Star" 强信号组合（2 个以上同时触发 → 严重质疑）
+
+```
+[ ] archived = true
+[ ] pushed_at 超过 1 年未更新
+[ ] open_issues > 200 且平均无回复
+[ ] fork/star < 0.02 且 star 数 > 1000
+[ ] bus_factor = 1 且最后贡献者 > 6 个月未活跃
+[ ] star 增长有竖直尖刺且无对应 PR/issue 增加
+[ ] 0 个依赖（dependents_count = 0）但 star 数万
+[ ] 无 LICENSE 文件
+```
+
+---
+
+## 3. 可从 GitHub API 直接拿的信号清单（无需额外抓取）
+
+### `GET /repos/{owner}/{repo}` 单次调用即得
+
+```
+stargazers_count      ← 总 star 数
+forks_count           ← fork 数（/star 得比率）
+subscribers_count     ← watcher 数（/star 得比率）
+open_issues_count     ← open issue + PR 数
+pushed_at             ← 最后 push 时间（活跃度代理）
+updated_at            ← 元数据最后更新
+created_at            ← 项目年龄
+archived              ← 是否已归档（archived=true → 强信号）
+disabled              ← 是否被禁用
+license.spdx_id       ← 许可证 SPDX 标识
+topics                ← 标签（辅助类别判断）
+language              ← 主要编程语言
+description           ← 项目描述（是否有文字）
+has_wiki / has_pages  ← 是否有文档
+size                  ← 仓库大小（极小 size + 高 star = 可疑）
+```
+
+### 需额外端点（一次 API 调用）
+
+```
+GET /repos/{owner}/{repo}/stats/commit_activity  → 过去52周每周 commit 数
+GET /repos/{owner}/{repo}/stats/contributors     → 贡献者列表 + 各自 commit 数（Bus Factor 计算）
+GET /repos/{owner}/{repo}/releases/latest        → 最近 release 日期 + tag
+GET /repos/{owner}/{repo}/community/profile      → README/License/SECURITY/CoC 有无
+GET /repos/{owner}/{repo}/contents/.github       → CI workflows 存在性
+```
+
+---
+
+## 4. antistar 现有数据（fake_rate + ratio_signal）可补充的信号
+
+antistar 目前输出（layer2.analyze_repo）：
+
+| 现有字段 | 对应质量评分体系信号 | 覆盖情况 |
+|---|---|---|
+| `fake_rate` | 账号维度的"population quality"——stargazer 中假号比例 | 独特，其他体系无 |
+| `ratio_signal` | fork/star + watcher/star 双比率异常检测 | 对应 Snyk 的 Popularity 健康度、OSSF Criticality 的依赖信号 |
+| `star_anomaly_score` | 时间序列突变（PELT）检测购星爆发 | 对应 StarScout 的 lockstep 签名，其他体系无 |
+| `account_anomaly_score` | 账号级平均假号概率 | 独特 |
+| `suspicious_windows` | 具体购星事件时间窗口 + severity | 独特，提供可解释证据 |
+| `effective_stars` | 去除假号后的"有效星数" | 独特 |
+
+**现有数据缺口（需新增才能回答"值不值得"）：**
+
+```
+缺失 1: pushed_at / 活跃天数（仓库休眠检测）
+缺失 2: Bus Factor（贡献者集中度）
+缺失 3: issue 响应率（open issues / closed issues 比）
+缺失 4: release 频率 / 最后 release 距今
+缺失 5: dependents_count（被依赖数，是最强"真实价值"代理指标）
+缺失 6: OSSF Scorecard 分（可 API 查询，0成本）
+缺失 7: 许可证类型（商业友好度）
+```
+
+---
+
+## 5. 推荐给 antistar skill 的"质量评估维度"框架
+
+### 框架名：MERIT Score（Maintenance / Evidence / Reach / Integrity / Transparency）
+
+设最终分 Q ∈ [0, 100]，越高越"值得"其 star 数：
+
+```
+Q = 30×M + 20×E + 20×R + 20×I + 10×T
+```
+
+| 维度 | 符号 | 权重 | 具体信号 | 来源 | 说明 |
+|---|---|---|---|---|---|
+| **Maintenance 维护活跃度** | M | 30% | pushed_at(90天内有提交→1.0，365天内→0.5，730天+→0.0) + commit_frequency(周均) + release频率 + issue响应率 | GitHub API `/repos` + `/stats/commit_activity` | 借鉴 OSSF Maintained check + CHAOSS Release Frequency + npms.io Maintenance |
+| **Evidence of Use 真实使用证据** | E | 20% | fork/star比率(≥0.15→满分) + watcher/star比率 + dependents_count + 下载量（若有 registry） | GitHub API + deps.dev | 借鉴 OSSF Criticality dependents_count(权重×2) + npms.io Popularity |
+| **Reach 影响力/重要性** | R | 20% | effective_stars（antistar现有）+ star增长曲线平滑度 + 贡献者组织多样性（org_count） | antistar layer2 + GitHub `/stats/contributors` | 借鉴 OSSF Criticality org_count + contributor_count |
+| **Integrity 可信度** | I | 20% | (1 - fake_rate)（antistar现有）+ (1 - ratio_signal) + star_anomaly惩罚 + Bus Factor | antistar layer2 + GitHub `/stats/contributors` | antistar 独有贡献，其他体系无此维度 |
+| **Transparency 透明度/工程规范** | T | 10% | LICENSE存在+OSI兼容 + README质量 + CI存在 + SECURITY.md + OSSF Scorecard分(可选) | GitHub Community Profile API + scorecard.dev API | 借鉴 OSSF Scorecard License/Security-Policy/CI-Tests + npms.io Carefulness |
+
+### 阈值建议（基于上述体系参考值）
+
+```
+Q ≥ 70 → "值得这些 star"（Deserved）
+Q 40-70 → "部分配得上，需关注 [具体弱项]"（Mixed）
+Q < 40 → "star 数虚高，高风险"（Inflated）
+```
+
+### antistar 专属加乘规则（置信度修正）
+
+```
+如果 fake_rate > 0.35 → Q 直接 × 0.5（强惩罚，不因其他维度高而掩盖）
+如果 archived = true → M = 0 且 Q 上限 = 40
+如果 pushed_at > 2年 且 open_issues > 100 → M = 0
+如果 effective_stars/real_stars < 0.5 → 在报告中强调"超过50%的星来自可疑账号"
+```
+
+---
+
+## 6. 引用链接
+
+- [OSSF Scorecard - checks.md 完整 20 项说明](https://github.com/ossf/scorecard/blob/main/docs/checks.md)
+- [OpenSSF Scorecard 公开 API（无需认证）](https://api.securityscorecards.dev/)
+- [OSSF Scorecard v5 结构化结果博客](https://openssf.org/blog/2024/04/17/beyond-scores-with-openssf-scorecard-granular-structured-results-for-custom-policy-enforcement/)
+- [OSSF Criticality Score - README + 公式参数表](https://github.com/ossf/criticality_score/blob/main/README.md)
+- [OSSF Criticality Score 方法论解读（OpenSSF 博客）](https://openssf.org/blog/2023/07/28/understanding-and-applying-the-openssf-criticality-score-in-open-source-projects/)
+- [CHAOSS Starter Project Health Model（四维）](https://chaoss.community/kb/metrics-model-starter-project-health/)
+- [CHAOSS Time to First Response 指标定义](https://chaoss.community/kb/metric-time-to-first-response/)
+- [Snyk Advisor npm 包健康分析](https://snyk.io/advisor/npm-package/snyk)
+- [npms.io About 页（评分算法官方说明）](https://npms.io/about)
+- [deps.dev FAQ - 提供哪些数据信号](https://docs.deps.dev/faq/index.html)
+- [Google 发布 deps.dev API 公告](https://security.googleblog.com/2023/04/announcing-depsdev-api-critical.html)
+- [GitHub 高星低质问题分析 - DEV Community](https://dev.to/robertcoopercode/should-the-quality-of-github-projects-be-evaluated-by-their-starcount-dp5)
+- [Six Million Suspected Fake Stars - arXiv CMU/NCSU/Socket 研究](https://arxiv.org/html/2412.13459v2)
+- [Fake GitHub Stars Economy - StartupHub.ai](https://www.startuphub.ai/ai-news/cybersecurity/2026/github-fake-stars-reputation-as-a-service)
+- [GitHub Stars 含义解析（rushis.com）](https://www.rushis.com/github-stars-what-they-measure-and-what-they-do-not/)
+- [Predicting OSS Sustainability with Deep Learning - arXiv 2025](https://arxiv.org/pdf/2602.09064)
+- [OSS Communities Sustainability & Code Quality - Springer 2024](https://link.springer.com/article/10.1007/s10664-024-10529-6)
+- [npms.io Score Formula 研究（Concordia University）](https://users.encs.concordia.ca/~shang/pubs/npms.pdf)
+- [GitHub REST API - Repository Statistics](https://docs.github.com/en/rest/metrics/statistics)
+- [OSSF scorecard.dev Web Viewer](https://scorecard.dev/)
+
+---
+
+## 附：给 antistar 开发者的快速行动建议
+
+**可以本周内接入（0 额外成本）：**
+1. `pushed_at` + `archived` 字段：已在 `/repos/{owner}/{repo}` 响应中，仅需解析并加入 layer2 输入
+2. OSSF Scorecard API：`curl https://api.securityscorecards.dev/projects/github.com/{owner}/{repo}` 无认证，返回 JSON，可做缓存
+
+**需要一次额外 API 调用：**
+3. `/stats/contributors` → Bus Factor 计算（最小人数覆盖 50% commits）
+4. `/community/profile` → README/LICENSE/SECURITY.md 存在性一次性检查
+5. `/releases/latest` → 最后 release 日期
+
+**成本较高但价值最高：**
+6. `dependents_count`：GitHub Dependency Graph API（需认证）或 deps.dev API（`https://api.deps.dev/v3alpha/systems/github/packages/{owner}%2F{repo}:dependents`）
+
+**注意事项：**
+- antistar 的 fake_rate + ratio_signal + star_anomaly 三个维度在现有体系中**独一无二**，其他工具均无此能力，应作为差异化核心卖点
+- OSSF Scorecard 分可作为"工程规范"维度的低成本代理，但其 20 项全为安全/流程导向，无法直接反映"代码质量"
+- star 数永远是 lagging indicator（滞后指标），antistar 给出的 effective_stars 才是真正的 leading signal
