@@ -25,9 +25,13 @@ based on your assessment of **$1**. Assume:
 
 ## 客观数据采集（skill 加载时预执行，结果已内联在下方）
 
+### 0. 确保 antistar server 运行（自动启动 if needed）
+
+!`if curl -sf http://localhost:8000/api/health --max-time 2 > /dev/null 2>&1; then echo "[skill] antistar server already running"; else echo "[skill] antistar server not running, starting in background..."; cd D:/projects2/antistar && nohup python start.py --no-browser > /tmp/antistar_server.log 2>&1 & disown; for i in $(seq 1 20); do sleep 1; if curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] antistar server ready after ${i}s"; break; fi; done; if ! curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] WARN: server did not start within 20s (check /tmp/antistar_server.log)"; fi; fi`
+
 ### 1. antistar 检测结果（核心，占总分动态权重 20-50%）
 
-!`curl -s -X POST http://localhost:8000/api/analyze -H "Content-Type: application/json" -d "{\"repo\": \"$1\"}" --max-time 90 2>&1 || echo '{"error": "ANTISTAR_SERVER_DOWN", "hint": "Please run: cd D:/projects2/antistar && python start.py --no-browser"}'`
+!`curl -s -X POST http://localhost:8000/api/analyze -H "Content-Type: application/json" -d "{\"repo\": \"$1\"}" --max-time 120 2>&1 || echo '{"error": "ANTISTAR_API_FAILED", "hint": "Server should auto-start in Step 0. If still failing, check /tmp/antistar_server.log"}'`
 
 ### 2. OSSF Scorecard（可选，404 时降级为空对象）
 

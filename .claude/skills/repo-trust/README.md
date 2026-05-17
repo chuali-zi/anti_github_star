@@ -18,9 +18,16 @@
 
 | 依赖 | 启动方式 | 失败时表现 |
 |---|---|---|
-| antistar API server | `cd D:/projects2/antistar && python start.py --no-browser` | skill 注入返回 `error: ANTISTAR_SERVER_DOWN`，会提示用户启动 |
-| GitHub CLI `gh` | `gh auth login` | repo metadata 缺失，置信度降为 LOW |
-| OSSF Scorecard API | 公开免费，无需 auth | 小项目可能 404，跳过即可 |
+| antistar API server | **skill 自动启动**（Step 0 检测+nohup 拉起，1-15s ready） | 若 20s 内仍未起来，skill 在数据缺失模式下继续，置信度 LOW |
+| GitHub CLI `gh` | `gh auth login`（一次性配置） | repo metadata 缺失，置信度降为 LOW |
+| OSSF Scorecard API | 公开免费，无需 auth | 小项目可能 404，skill 已用 `curl -sf` 优雅降级到 `{}` |
+
+**自启动机制**：每次 `/repo-trust` 触发时，skill 先 health check `localhost:8000`：
+- ✅ 已运行 → 直接用
+- ❌ 没运行 → `nohup python start.py --no-browser & disown`，轮询 20s 等 ready
+- 后续调用秒回（server 持续 detached 运行）
+
+实测：冷启动 1s 内 server ready，detach 后跨 shell 仍活。
 
 ## 设计要点
 
