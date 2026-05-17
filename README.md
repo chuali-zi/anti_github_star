@@ -21,13 +21,28 @@ python start.py
 
 适合 Claude Code 用户。Skill 自动启动 server，调用 antistar + GitHub API + OSSF Scorecard，按 **MERIT 框架**（动态权重 antistar 占 20-50%）+ 5 层反端水技术给出 **Overrated / Fairly Rated / Underrated** verdict。
 
+**项目内使用**（最简单）：
 ```
-# 在 antistar 项目目录中打开 Claude Code，然后：
+# 在 antistar 仓库目录中打开 Claude Code，然后：
 /repo-trust facebook/react
 /repo-trust ibagroup-eu/Visual-Flow
 ```
 
-[详细文档 →](./.claude/skills/repo-trust/README.md)
+**全局安装**（在任何项目里都能用 `/repo-trust`）：
+
+把这句话发给 Claude Code agent（它会自动按 INSTALL.md 执行）：
+> 请按照 `<antistar>/.claude/skills/repo-trust/INSTALL.md` 把 repo-trust skill 全局安装。
+
+或手动一行：
+```bash
+# Unix / Git Bash
+cp -r .claude/skills/repo-trust "$HOME/.claude/skills/" && export ANTISTAR_ROOT="$PWD"
+# 重启 Claude Code 后即可在任何目录用
+```
+
+文档：
+- [skill 使用文档](./.claude/skills/repo-trust/README.md)
+- [全局安装指南（agent-readable）](./.claude/skills/repo-trust/INSTALL.md)
 
 ### 方式 3 · CLI / Python 库（程序集成）
 

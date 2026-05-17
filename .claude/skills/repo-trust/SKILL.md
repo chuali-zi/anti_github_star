@@ -27,7 +27,10 @@ based on your assessment of **$1**. Assume:
 
 ### 0. 确保 antistar server 运行（自动启动 if needed）
 
-!`if curl -sf http://localhost:8000/api/health --max-time 2 > /dev/null 2>&1; then echo "[skill] antistar server already running"; else echo "[skill] antistar server not running, starting in background..."; cd D:/projects2/antistar && nohup python start.py --no-browser > /tmp/antistar_server.log 2>&1 & disown; for i in $(seq 1 20); do sleep 1; if curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] antistar server ready after ${i}s"; break; fi; done; if ! curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] WARN: server did not start within 20s (check /tmp/antistar_server.log)"; fi; fi`
+> **路径优先级**：`$ANTISTAR_ROOT` 环境变量 > `~/antistar` > `D:/projects2/antistar`（开发者默认）。
+> 安装到全局后请通过 `export ANTISTAR_ROOT=/your/path/to/antistar` 覆盖。详见 INSTALL.md。
+
+!`ANTISTAR_ROOT="${ANTISTAR_ROOT:-$HOME/antistar}"; if [ ! -f "$ANTISTAR_ROOT/start.py" ]; then ANTISTAR_ROOT="D:/projects2/antistar"; fi; if curl -sf http://localhost:8000/api/health --max-time 2 > /dev/null 2>&1; then echo "[skill] antistar server already running"; else echo "[skill] antistar server not running, starting from $ANTISTAR_ROOT..."; if [ ! -f "$ANTISTAR_ROOT/start.py" ]; then echo "[skill] FATAL: cannot find antistar/start.py. Set ANTISTAR_ROOT env var or clone the antistar repo. See .claude/skills/repo-trust/INSTALL.md"; else cd "$ANTISTAR_ROOT" && nohup python start.py --no-browser > /tmp/antistar_server.log 2>&1 & disown; for i in $(seq 1 20); do sleep 1; if curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] antistar server ready after ${i}s"; break; fi; done; if ! curl -sf http://localhost:8000/api/health --max-time 1 > /dev/null 2>&1; then echo "[skill] WARN: server did not start within 20s (check /tmp/antistar_server.log)"; fi; fi; fi`
 
 ### 1. antistar 检测结果（核心，占总分动态权重 20-50%）
 
