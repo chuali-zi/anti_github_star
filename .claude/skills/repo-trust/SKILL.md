@@ -29,21 +29,23 @@ based on your assessment of **$1**. Assume:
 
 !`curl -s -X POST http://localhost:8000/api/analyze -H "Content-Type: application/json" -d "{\"repo\": \"$1\"}" --max-time 90 2>&1 || echo '{"error": "ANTISTAR_SERVER_DOWN", "hint": "Please run: cd D:/projects2/antistar && python start.py --no-browser"}'`
 
-### 2. OSSF Scorecard（可选）
+### 2. OSSF Scorecard（可选，404 时降级为空对象）
 
-!`curl -s "https://api.securityscorecards.dev/projects/github.com/$1" --max-time 10 2>&1 || echo "{}"`
+!`curl -sf "https://api.securityscorecards.dev/projects/github.com/$1" --max-time 10 2>&1 || echo "{}"`
 
 ### 3. GitHub repo metadata
 
-!`gh api /repos/$1 --jq '{stargazers_count, forks_count, watchers_count, open_issues_count, pushed_at, created_at, archived, license: .license.spdx_id, language, description, default_branch, size}' 2>&1 || echo "{}"`
+> **注意**：endpoint 不带前导 `/`（Git Bash on Windows 会把 `/repos/...` 错误转换为 `C:/Program Files/Git/repos/...`）。
+
+!`MSYS_NO_PATHCONV=1 gh api "repos/$1" --jq '{stargazers_count, forks_count, watchers_count, open_issues_count, pushed_at, created_at, archived, license: .license.spdx_id, language, description, default_branch, size}' 2>&1 || echo "{}"`
 
 ### 4. Latest commits（活跃度证据）
 
-!`gh api /repos/$1/commits --jq '.[0:5] | map({sha: .sha[0:7], date: .commit.author.date, msg: .commit.message | split("\n")[0]})' 2>&1 || echo "[]"`
+!`MSYS_NO_PATHCONV=1 gh api "repos/$1/commits" --jq '.[0:5] | map({sha: .sha[0:7], date: .commit.author.date, msg: .commit.message | split("\n")[0]})' 2>&1 || echo "[]"`
 
-### 5. Open issues + recent closed（响应性证据）
+### 5. Open issues（响应性证据）
 
-!`gh api '/repos/$1/issues?state=open&per_page=5' --jq 'map({number, title, created_at, user: .user.login})' 2>&1 || echo "[]"`
+!`MSYS_NO_PATHCONV=1 gh api "repos/$1/issues?state=open&per_page=5" --jq 'map({number, title, created_at, user: .user.login})' 2>&1 || echo "[]"`
 
 ---
 
